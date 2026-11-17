@@ -58,7 +58,8 @@ func TestNewPanelTypes(t *testing.T) {
 	_, errs := Parse([]byte(`{"panels":[
 		{"type":"markdown","text":"# Notes"},
 		{"type":"chart","vega":{"data":{"values":[{"a":1}]},"mark":"bar","encoding":{"x":{"field":"a"}}}},
-		{"type":"images","streams":["samples"]}]}`))
+		{"type":"images","streams":["samples"]},
+		{"type":"stat","streams":["exp-*"],"fields":["converged","loss"]}]}`))
 	if len(errs) != 0 {
 		t.Fatalf("unexpected errors: %v", errs)
 	}
@@ -66,13 +67,14 @@ func TestNewPanelTypes(t *testing.T) {
 		{"type":"markdown","text":"","streams":["a"]},
 		{"type":"chart","vega":{"mark":"bar"}},
 		{"type":"chart","streams":["a"],"vega":{"data":{"values":[]}}},
-		{"type":"logs","streams":["a"],"field":"x"}]}`))
+		{"type":"logs","streams":["a"],"field":"x"},
+		{"type":"stat","streams":["a"]}]}`))
 	all := ""
 	for _, e := range errs {
 		all += e.String() + "\n"
 	}
 	for _, want := range []string{"panels[0].streams: unknown key", "panels[0].text: markdown text required",
-		`panels[1].streams: list of stream names`, `inline data: "vega"`, `panels[2].vega.data: use either`, "panels[3].field: unknown key"} {
+		`panels[1].streams: list of stream names`, `inline data: "vega"`, `panels[2].vega.data: use either`, "panels[3].field: unknown key", "panels[4].fields: list of fields"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("missing %q in:\n%s", want, all)
 		}

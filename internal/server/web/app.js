@@ -70,7 +70,7 @@ function compileFilter(expr) {
 class Panel {
   constructor(spec, container) {
     this.spec = spec;
-    this.window = spec.window || { chart: 10000, logs: 200, table: 50, images: 12 }[spec.type];
+    this.window = spec.window || { chart: 10000, logs: 200, table: 50, images: 12, stat: 1000 }[spec.type];
     this.streams = spec.streams || [];
     this.res = this.streams.map(globRe);
     this.rows = new Map(); // stream -> rows (oldest first)
@@ -259,7 +259,53 @@ class ImagesPanel extends Panel {
   }
 }
 
-const PANELS = { chart: ChartPanel, logs: LogsPanel, table: TablePanel, images: ImagesPanel, markdown: MarkdownPanel };
+// StatPanel shows the latest value of each field per stream (like W&B run
+// summaries). Rows may have different shapes, so each field takes the newest
+// row that has it. Conditions (e.g. "converged") are computed by the producer.
+function fmtStat(v) {
+  if (v === undefined || v === null) return el("span", { className: "stat-none" }, "–");
+  if (typeof v === "boolean") return el("span", { className: v ? "stat-true" : "stat-false" }, v ? "✓ true" : "✗ false");
+  if (typeof v === "number") {
+    const a = Math.abs(v);
+    const s = Number.isInteger(v) ? v.toLocaleString("en-US")
+      : a !== 0 && (a < 1e-3 || a >= 1e6) ? v.toExponential(3) : String(Number(v.toPrecision(4)));
+    return el("span", {}, s);
+  }
+  return el("span", {}, typeof v === "object" ? JSON.stringify(v) : String(v));
+}
+
+class StatPanel extends Panel {
+  async init() {
+    this.box = el("div", { className: "stat" });
+    this.body.append(this.box);
+  }
+
+  latest(rows, field) {
+    for (let i = rows.length - 1; i >= 0; i--) if (rows[i][field] !== undefined) return rows[i][field];
+    return undefined;
+  }
+
+  flush() {
+    if (!this.pendingAdd.length && !this.pendingRemove.length) return;
+    this.pendingAdd = [];
+    this.pendingRemove = [];
+    const fields = this.spec.fields;
+    const streams = [...this.rows.keys()].sort();
+    if (streams.length === 1) { // one stream: big tiles
+      const rs = this.rows.get(streams[0]);
+      this.box.replaceChildren(el("div", { className: "stat-tiles" }, ...fields.map((f) =>
+        el("div", { className: "stat-tile" }, el("div", { className: "stat-value" }, fmtStat(this.latest(rs, f))),
+          el("div", { className: "stat-label" }, f)))));
+      return;
+    }
+    this.box.replaceChildren(el("table", {},
+      el("thead", {}, el("tr", {}, el("th", {}, "run"), ...fields.map((f) => el("th", {}, f)))),
+      el("tbody", {}, ...streams.map((s) => el("tr", {}, el("td", {}, s),
+        ...fields.map((f) => el("td", {}, fmtStat(this.latest(this.rows.get(s), f)))))))));
+  }
+}
+
+const PANELS = { chart: ChartPanel, logs: LogsPanel, table: TablePanel, images: ImagesPanel, stat: StatPanel, markdown: MarkdownPanel };
 
 // ---------- dashboard ----------
 

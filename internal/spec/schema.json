@@ -18,7 +18,7 @@
         "additionalProperties": false,
         "required": ["type"],
         "properties": {
-          "type": {"enum": ["chart", "logs", "table", "images", "markdown"]},
+          "type": {"enum": ["chart", "logs", "table", "images", "stat", "markdown"]},
           "title": {"type": "string"},
           "id": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$", "description": "name used in layout"},
           "streams": {
@@ -29,10 +29,11 @@
           },
           "window": {
             "type": "integer", "minimum": 1, "maximum": 100000,
-            "description": "recent rows per stream; default chart 10000, logs 200, table 50, images 12"
+            "description": "recent rows per stream; default chart 10000, logs 200, table 50, images 12, stat 1000"
           },
           "filter": {"type": "string", "description": "Vega expression over datum; only matching rows reach the panel, e.g. \"isValid(datum.val_loss)\". Applied after window."},
           "text": {"type": "string", "description": "markdown panels only"},
+          "fields": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "stat panels only: fields whose latest value per stream is shown (booleans as check/cross)"},
           "field": {"type": "string", "description": "images panels only: row field holding an image/video URL (default \"image\")"},
           "vega": {
             "type": "object",

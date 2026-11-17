@@ -28,6 +28,8 @@ type Panel struct {
 	Vega    json.RawMessage `json:"vega,omitempty"`
 	Text    string          `json:"text,omitempty"`
 	Field   string          `json:"field,omitempty"`
+	// Fields lists the fields a stat panel shows (latest value per stream).
+	Fields []string `json:"fields,omitempty"`
 	// Filter is a Vega expression over `datum`; only matching rows reach the panel.
 	Filter string `json:"filter,omitempty"`
 }
@@ -43,16 +45,17 @@ var panelKeys = map[string][]string{
 	"logs":     {"type", "id", "title", "streams", "window", "filter"},
 	"table":    {"type", "id", "title", "streams", "window", "filter"},
 	"images":   {"type", "id", "title", "streams", "window", "filter", "field"},
+	"stat":     {"type", "id", "title", "streams", "window", "filter", "fields"},
 	"markdown": {"type", "id", "title", "text"},
 }
 
-var panelTypes = []string{"chart", "logs", "table", "images", "markdown"}
+var panelTypes = []string{"chart", "logs", "table", "images", "stat", "markdown"}
 
-var defaultWindow = map[string]int{"chart": DefaultWindow, "logs": 200, "table": 50, "images": 12}
+var defaultWindow = map[string]int{"chart": DefaultWindow, "logs": 200, "table": 50, "images": 12, "stat": 1000}
 
 var (
 	dashboardKeys = []string{"title", "panels", "layout"}
-	allPanelKeys  = []string{"type", "id", "title", "streams", "window", "filter", "vega", "text", "field"}
+	allPanelKeys  = []string{"type", "id", "title", "streams", "window", "filter", "vega", "text", "field", "fields"}
 )
 
 // ServerFields are added to every row by the server.
@@ -136,6 +139,10 @@ func Parse(raw []byte) (*Dashboard, []Error) {
 		case "images":
 			if p.Field == "" {
 				p.Field = "image"
+			}
+		case "stat":
+			if len(p.Fields) == 0 {
+				errs = append(errs, Error{Path: at + ".fields", Msg: `list of fields to show required, e.g. ["converged", "loss"]`})
 			}
 		case "markdown":
 			if strings.TrimSpace(p.Text) == "" {
@@ -248,6 +255,8 @@ func Warnings(d *Dashboard, fieldsFor func(patterns []string) (map[string][]stri
 			used, derived = vegaFields(p.Vega)
 		case "images":
 			used = []string{p.Field}
+		case "stat":
+			used = p.Fields
 		default:
 			continue
 		}

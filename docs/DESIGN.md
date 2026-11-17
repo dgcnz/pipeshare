@@ -89,7 +89,9 @@ streams that do not exist yet; it fills in when they appear.
 - `window` bounds how many recent rows per stream are loaded (default 10,000). This is the MVP's
   only large-data mechanism; no promise of arbitrary large-data semantics.
 - Panel types: `chart` (Vega-Lite), `logs` (renders `line` / `msg` / whole object as text),
-  `table`, `images` (grid of image/video URLs from a row `field`, default `image`), `markdown`
+  `table`, `images` (grid of image/video URLs from a row `field`, default `image`), `stat` (latest
+value of each of `fields` per stream, newest row that has the field; booleans as ✓/✗; like W&B
+run summaries), `markdown`
   (`text`, no streams; rendered with marked and sanitized with DOMPurify). Each type accepts only
   its own keys; unknown keys get did-you-mean errors.
 
@@ -261,6 +263,9 @@ Known gaps:
   windows for now.
 - Snapshot-on-reconnect instead of durable cross-stream replay.
 - Missing data produces warnings, not errors (dashboards may precede their streams).
+- Status/convergence: conditions are computed by the producer's script and pushed as plain fields
+  (e.g. `converged: true`); the `stat` panel only shows latest values. No thresholds or color rules
+  in the spec (that would be invented presentation logic).
 - Row selection borrows Vega expressions (`filter`) instead of a custom query syntax; derived values
   such as "latest value per run" use plain Vega-Lite transforms (`argmax`), documented as a recipe
   rather than a feature. Both came from watching a fresh agent build a dashboard from raw logs.

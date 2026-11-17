@@ -78,6 +78,7 @@ Panel types and keys (title, id and window are optional everywhere; filter on al
   logs      streams              shows "line"/"msg"/"message", else the row (200)
   table     streams              newest rows first (50)
   images    streams, field       image/video grid from a URL field, default "image" (12)
+  stat      streams, fields      latest value of each field per stream; booleans as ✓/✗ (1000)
   markdown  text                 notes, conclusions, links (no streams)
 
 Static chart with inline data (no streams), e.g. final results or a baseline:
@@ -99,7 +100,13 @@ so raise window when the matching rows are sparse.
   {"type": "chart", "streams": ["exp-*"], "filter": "isValid(datum.val_loss)", "vega": {...}}
   {"type": "logs", "streams": ["exp-*"], "filter": "isValid(datum.level)", "window": 5000}
 
-Latest value per run, live (standard Vega-Lite argmax):
+Status at a glance: compute conditions in your script and push them as fields; a stat
+panel shows the latest value of each field per stream (rows lacking a field are skipped):
+
+  tail -F train.log | python parse.py | python add_converged.py | pipeshare push exp-42
+  {"type": "stat", "streams": ["exp-*"], "fields": ["converged", "loss", "step"]}
+
+Latest value per run as a chart (standard Vega-Lite argmax):
 
   {"type": "chart", "streams": ["exp-*"], "filter": "isValid(datum.val_loss)",
    "vega": {"transform": [{"aggregate": [{"op": "argmax", "field": "step", "as": "last"}],
