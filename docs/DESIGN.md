@@ -22,7 +22,11 @@ than existing tools (see §9).
 3. **No imposed workflow.** No project/run hierarchy; pushing to a new name creates the stream.
 4. **Idempotent and safe to retry.** `apply` is keyed by name; every write supports `--dry-run`.
 5. **Never break the producer.** pipeshare must not block or kill the process feeding it.
-6. **Invent only for data binding; borrow standards for presentation.** pipeshare's own concepts
+6. **A live view, not a record.** Dashboards and streams are temporary views of work in progress;
+   the source of truth stays in log files, checkpoints and experiment trackers (W&B, …). pipeshare
+   is not an experiment tracker: no history guarantees, no upserts, no cross-run archives.
+   Retention trimming is fine; cleanup (delete the dashboard, then orphaned streams) is normal use.
+7. **Invent only for data binding; borrow standards for presentation.** pipeshare's own concepts
    are about which rows reach which panel (`streams`, `window`, panel types). Anything
    presentational uses an existing standard verbatim: Vega-Lite (charts), Markdown (text), CSS
    `grid-template-areas` (layout). No home-made styling vocabulary (e.g. `width: "third"`), and
@@ -281,8 +285,12 @@ Known gaps:
   such as "latest value per run" use plain Vega-Lite transforms (`argmax`), documented as a recipe
   rather than a feature. Both came from watching a fresh agent build a dashboard from raw logs.
 - Layout borrows CSS `grid-template-areas` instead of an invented width vocabulary; Tailwind/CSS
-  classes rejected for the spec (see principle 6). An explicit HTML panel remains the escape hatch
+  classes rejected for the spec (see principle 7). An explicit HTML panel remains the escape hatch
   if dashboards ever need full styling control.
+- Orphaned streams (matched by no dashboard's panels) are shown in their own section of the index
+  page and `pipeshare ls`; `pipeshare rm --orphans` deletes them (combined with deleting a
+  dashboard, it also removes streams only that dashboard used). No automatic expiry: few
+  dashboards, cleaned up by hand.
 - Static content needs no special mode: a stream pushed once is static; charts may carry inline data.
 - Files are uploaded separately and referenced by path from rows (not embedded in JSONL), keeping
   streams small and the input contract plain JSON.

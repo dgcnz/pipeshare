@@ -259,16 +259,49 @@ func (s *Server) pushStream(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) listStreams(w http.ResponseWriter, r *http.Request) {
+// usage loads streams (newest activity first) and, per dashboard, the stream
+// patterns its panels use. A stream no dashboard matches is "orphaned".
+func (s *Server) usage() ([]store.StreamInfo, map[string][]string, []store.Dashboard, error) {
 	ss, err := s.Store.Streams()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	sort.SliceStable(ss, func(i, j int) bool { return ss[i].LastTS > ss[j].LastTS })
+	ds, err := s.Store.Dashboards()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	pats := map[string][]string{}
+	for _, d := range ds {
+		full, err := s.Store.Dashboard(d.Name)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if spec, errs := spec.Parse(full.Spec); len(errs) == 0 {
+			for _, p := range spec.Panels {
+				pats[d.Name] = append(pats[d.Name], p.Streams...)
+			}
+		}
+	}
+	return ss, pats, ds, nil
+}
+
+func (s *Server) listStreams(w http.ResponseWriter, r *http.Request) {
+	ss, pats, ds, err := s.usage()
 	if err != nil {
 		fail(w, 500, err.Error(), "")
 		return
 	}
 	out := make([]map[string]any, len(ss))
 	for i, si := range ss {
+		usedBy := []string{}
+		for _, d := range ds {
+			if store.MatchAny(pats[d.Name], si.Name) {
+				usedBy = append(usedBy, d.Name)
+			}
+		}
 		out[i] = map[string]any{"name": si.Name, "rows": si.Rows, "last_seq": si.LastSeq, "last_ts": si.LastTS,
-			"fields": si.Fields, "url": s.urlPath("/s/" + si.Name)}
+			"fields": si.Fields, "used_by": usedBy, "url": s.urlPath("/s/" + si.Name)}
 	}
 	writeJSON(w, 200, out)
 }
@@ -393,15 +426,24 @@ func (s *Server) putDashboard(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listDashboards(w http.ResponseWriter, r *http.Request) {
-	ds, err := s.Store.Dashboards()
+	ss, pats, ds, err := s.usage()
 	if err != nil {
 		fail(w, 500, err.Error(), "")
 		return
 	}
 	out := make([]map[string]any, len(ds))
 	for i, d := range ds {
-		out[i] = map[string]any{"name": d.Name, "updated_at": d.UpdatedAt, "url": s.urlPath("/d/" + d.Name)}
+		n, last := 0, ""
+		for _, si := range ss {
+			if store.MatchAny(pats[d.Name], si.Name) {
+				n++
+				last = max(last, si.LastTS)
+			}
+		}
+		out[i] = map[string]any{"name": d.Name, "updated_at": d.UpdatedAt, "streams": n, "last_ts": last,
+			"url": s.urlPath("/d/" + d.Name)}
 	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i]["last_ts"].(string) > out[j]["last_ts"].(string) })
 	writeJSON(w, 200, out)
 }
 

@@ -428,17 +428,36 @@ function streamSpec(name, info, rows) {
   return { title: name, panels };
 }
 
+function ago(ts) {
+  if (!ts) return "no data yet";
+  const sec = (Date.now() - Date.parse(ts)) / 1000;
+  if (sec < 60) return "just now";
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
+  if (sec < 172800) return `${Math.floor(sec / 3600)}h ago`;
+  return `${Math.floor(sec / 86400)}d ago`;
+}
+
+// Index: dashboards, then streams in use, then orphaned streams (used by no
+// dashboard), each newest activity first, so cleanup is two obvious steps.
 async function index() {
   $("#title").textContent = "";
   const [streams, dashboards] = await Promise.all([api("/api/streams"), api("/api/dashboards")]);
   const link = (p, n) => el("a", { href: url(p).pathname + url(p).search }, n);
   const main = $("#main");
-  main.append(el("section", { className: "card" }, el("h2", {}, "Dashboards"),
-    dashboards.length ? el("ul", { className: "index" }, ...dashboards.map((d) => el("li", {}, link(`/d/${d.name}`, d.name), el("span", { className: "meta" }, d.updated_at))))
-      : el("div", { className: "empty" }, "none yet: pipeshare apply <name> -f spec.json")));
-  main.append(el("section", { className: "card" }, el("h2", {}, "Streams"),
-    streams.length ? el("ul", { className: "index" }, ...streams.map((s) => el("li", {}, link(`/s/${s.name}`, s.name), el("span", { className: "meta" }, `${s.rows} rows · ${s.fields.join(", ")}`))))
-      : el("div", { className: "empty" }, "none yet: cmd | pipeshare push <stream>")));
+  const section = (title, items, empty) => main.append(el("section", { className: "card" }, el("h2", {}, title),
+    items.length ? el("ul", { className: "index" }, ...items) : el("div", { className: "empty" }, empty)));
+  const streamItem = (s) => el("li", {}, link(`/s/${s.name}`, s.name),
+    el("span", { className: "meta" }, `${s.rows} rows · updated ${ago(s.last_ts)} · ${s.fields.join(", ")}`));
+  section("Dashboards", dashboards.map((d) => el("li", {}, link(`/d/${d.name}`, d.name),
+    el("span", { className: "meta" }, `${d.streams} streams · updated ${ago(d.last_ts)}`))),
+    "none yet: pipeshare apply <name> -f spec.json");
+  section("Streams", streams.filter((s) => s.used_by.length).map(streamItem), "none in use by a dashboard");
+  const orphans = streams.filter((s) => !s.used_by.length);
+  section(`Orphaned streams (${orphans.length})`, orphans.map(streamItem),
+    "none: every stream is used by a dashboard");
+  if (orphans.length) {
+    main.lastChild.append(el("div", { className: "meta-note" }, "Used by no dashboard. Clean up with: pipeshare rm --orphans"));
+  }
   setStatus("", "");
 }
 

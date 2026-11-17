@@ -8,8 +8,8 @@ Usage:
   cmd | pipeshare push [<stream>] [--tee]   append stdin (one JSON object per line)
   pipeshare apply <name> -f spec.json       create/replace a dashboard [--dry-run]
   pipeshare get <stream|dashboard> [-n N]   fields + last N rows, or a dashboard spec
-  pipeshare ls                              list streams and dashboards
-  pipeshare rm <stream|dashboard>           delete
+  pipeshare ls                              dashboards, streams, orphaned streams
+  pipeshare rm <name|glob>... [--orphans]   delete (--dry-run to preview)
   pipeshare upload <file>...                upload images/videos/CSV, prints paths
   pipeshare serve [--addr A] [--data DIR]   run the server
   pipeshare docs                            full manual with spec examples
@@ -157,6 +157,13 @@ mp4 webm csv json txt, up to 95 MiB.
 apply is idempotent (same name = same URL). Structural problems are errors; fields not
 (yet) present in the data are warnings, since dashboards may be created before data.
 Full schema: ` + "`pipeshare schema`" + `.
+
+## Cleanup
+Dashboards are temporary views, not a record (keep results in your logs/trackers). When done:
+delete the dashboard, then the streams no dashboard uses any more:
+
+  pipeshare rm my-dash
+  pipeshare rm --orphans --dry-run       # then without --dry-run
 
 ## Output
 Commands print one line by default, e.g. "ok losses http://host/d/losses". Add --json for

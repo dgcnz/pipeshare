@@ -147,3 +147,31 @@ func TestSplitStreamKeepsOrder(t *testing.T) {
 		t.Fatalf("got %q %s %v", s, rest, err)
 	}
 }
+
+func TestRmGlobsAndOrphans(t *testing.T) {
+	c, st := testServer(t, nil)
+	for _, n := range []string{"a-1", "a-2", "b"} {
+		runPusher(c, n, `{"x":1}`+"\n")
+	}
+	if err := c.do("PUT", "/api/dashboards/a-dash", []byte(`{"panels":[{"type":"logs","streams":["a-*"]}]}`), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	exists := func(n string) bool { _, err := st.Stream(n); return err == nil }
+
+	if code := runRm(c, []string{"a-*"}, rmOpts{}, true); code != exitUsage {
+		t.Fatalf("glob matching streams and a dashboard must be refused, got %d", code)
+	}
+	runRm(c, nil, rmOpts{orphans: true, dryRun: true}, true)
+	if !exists("b") {
+		t.Fatal("dry run deleted")
+	}
+	runRm(c, nil, rmOpts{orphans: true}, true)
+	if exists("b") || !exists("a-1") {
+		t.Fatal("--orphans should delete only b")
+	}
+	// deleting the dashboard together with --orphans also removes the streams only it used
+	runRm(c, []string{"a-dash"}, rmOpts{orphans: true}, true)
+	if exists("a-1") || exists("a-2") {
+		t.Fatal("streams used only by the deleted dashboard should be orphaned")
+	}
+}

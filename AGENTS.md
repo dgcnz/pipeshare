@@ -18,7 +18,7 @@ This publishes a live data stream to a persistent, shareable browser URL. Coding
 - **Unix composability:** Accept data from stdin, shell pipelines, scripts, and remote processes.
 - **Declarative visualizations:** Dashboards are defined using simple specifications with predefined components such as charts, tables, logs, images, and videos. Agents can compose these without writing entire frontend applications.
 - **Real-time streaming:** Dashboards update continuously as data arrives, including from multiple machines and HPC clusters.
-- **Persistent, shareable artifacts:** Every dashboard or artifact has a stable browser URL. Support both live dashboards and static, interactive content.
+- **Shareable artifacts:** Every dashboard or artifact has a stable browser URL for as long as it exists. Support both live dashboards and static, interactive content. Dashboards are temporary views of work in progress, not a record: persistent results stay in logs and experiment trackers (pipeshare is not an experiment tracker).
 - **Lightweight and self-hosted:** A central server handles publishing, storage, and access. Clients should require minimal dependencies and only narrowly scoped publishing credentials.
 - **General-purpose:** Although ML experiment monitoring is an important use case, pipeshare should work for arbitrary data streams, visualizations, and interactive artifacts.
 

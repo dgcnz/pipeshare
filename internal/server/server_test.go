@@ -132,3 +132,48 @@ func TestVersionedStatic(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamUsage(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	srv := New(st, "wtok", "rkey", t.TempDir())
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	do := func(method, path, body string) *http.Response {
+		r, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer wtok")
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	for _, n := range []string{"exp-1", "exp-2", "old"} {
+		do("POST", "/api/streams/"+n, `{"x":1}`).Body.Close()
+	}
+	do("PUT", "/api/dashboards/d", `{"panels":[{"type":"logs","streams":["exp-*"]}]}`).Body.Close()
+	resp := do("GET", "/api/streams", "")
+	var streams []struct {
+		Name   string   `json:"name"`
+		UsedBy []string `json:"used_by"`
+	}
+	json.NewDecoder(resp.Body).Decode(&streams)
+	resp.Body.Close()
+	used := map[string]int{}
+	for _, s := range streams {
+		used[s.Name] = len(s.UsedBy)
+	}
+	if used["exp-1"] != 1 || used["exp-2"] != 1 || used["old"] != 0 || streams[0].Name != "old" {
+		t.Fatalf("streams=%+v (want newest first, old orphaned)", streams)
+	}
+	resp = do("GET", "/api/dashboards", "")
+	var dash []struct{ Streams int }
+	json.NewDecoder(resp.Body).Decode(&dash)
+	resp.Body.Close()
+	if len(dash) != 1 || dash[0].Streams != 2 {
+		t.Fatalf("dashboards=%+v", dash)
+	}
+}
