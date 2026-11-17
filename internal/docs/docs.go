@@ -136,7 +136,7 @@ Put the path in a row field and show it with an images panel:
 
 Uploaded CSV/JSON can feed a chart: "data": {"url": "/a/....csv"}. Paths also work in
 markdown (![](/a/....png)) and Vega-Lite image marks. Allowed: png jpg gif webp svg
-mp4 webm csv json txt, up to 100 MiB.
+mp4 webm csv json txt, up to 95 MiB.
 
   pipeshare apply losses -f losses.json --dry-run   # validate only
   pipeshare apply losses -f losses.json             # prints the URL

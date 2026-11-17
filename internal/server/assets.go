@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-const maxAsset = 100 << 20 // 100 MiB
+const maxAsset = 95 << 20 // 95 MiB: stays under Cloudflare's 100 MB request limit
 
 // assetTypes are the uploadable file types, by extension.
 var assetTypes = map[string]string{
@@ -59,7 +59,7 @@ func (s *Server) uploadAsset(w http.ResponseWriter, r *http.Request) {
 	n, err := io.Copy(tmp, http.MaxBytesReader(w, r.Body, maxAsset))
 	tmp.Close()
 	if err != nil {
-		fail(w, 413, "upload failed or too large", "files are limited to 100 MiB")
+		fail(w, 413, "upload failed or too large", "files are limited to 95 MiB")
 		return
 	}
 	id := make([]byte, 16)

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"pipeshare/internal/server"
@@ -37,7 +38,7 @@ func loadAuth(dir string) (*authFile, error) {
 	return &a, os.WriteFile(p, b, 0o600)
 }
 
-func runServe(addr, dataDir string, retain int64) int {
+func runServe(addr, dataDir string, retain int64, publicURL string) int {
 	dataDir, err := filepath.Abs(dataDir)
 	if err != nil {
 		return report(err)
@@ -68,6 +69,13 @@ func runServe(addr, dataDir string, retain int64) int {
 	if host, port, _ := net.SplitHostPort(ln.Addr().String()); host == "::" || host == "0.0.0.0" {
 		if h, err := os.Hostname(); err == nil {
 			base = "http://" + net.JoinHostPort(h, port)
+		}
+	}
+	if publicURL != "" { // behind a proxy/tunnel: clients use this address
+		base = strings.TrimRight(publicURL, "/")
+		if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+			ln.Close()
+			return report(fmt.Errorf("--public-url must start with http:// or https://"))
 		}
 	}
 	cfg, err := writeConfig(serverConfig{URL: base, Token: a.WriteToken, ReadKey: a.ReadKey})

@@ -102,7 +102,7 @@ var cmdHelp = map[string]string{
 	"get":    "pipeshare get <stream|dashboard> [-n N]\n  Stream: row count, fields and the last N rows as JSONL (default 5).\n  Dashboard: its URL and spec.",
 	"ls":     "pipeshare ls\n  List streams (rows, fields) and dashboards.",
 	"rm":     "pipeshare rm <name> [--stream|--dashboard]\n  Delete a stream or dashboard. Use --stream/--dashboard if both exist.",
-	"serve":  "pipeshare serve [--addr 127.0.0.1:8080] [--data DIR] [--retain N]\n  Run the server (data default: ~/.local/share/pipeshare). --retain caps rows\n  kept per stream (default 1000000; oldest dropped). Writes ~/.config/pipeshare/\n  server.json so the CLI finds the server and token; elsewhere set PIPESHARE_URL\n  and PIPESHARE_TOKEN. Use --addr 0.0.0.0:8080 to accept other machines.",
+	"serve":  "pipeshare serve [--addr 127.0.0.1:8080] [--data DIR] [--retain N] [--public-url URL]\n  Run the server (data default: ~/.local/share/pipeshare). --retain caps rows\n  kept per stream (default 1000000; oldest dropped). Writes ~/.config/pipeshare/\n  server.json so the CLI finds the server and token; elsewhere set PIPESHARE_URL\n  and PIPESHARE_TOKEN. Use --addr 0.0.0.0:8080 to accept other machines, or keep localhost behind\n  a proxy/tunnel and pass --public-url https://host so printed URLs are right.",
 	"upload": "pipeshare upload <file>...\n  Upload images, videos or CSV/JSON files. Prints one URL path per file\n  (e.g. /a/3f2c....png) to put in a row field or a Vega-Lite data url.\n  Example:\n    img=$(pipeshare upload s.png)\n    jq -nc --arg img \"$img\" '{step: 500, image: $img}' | pipeshare push samples",
 	"docs":   "pipeshare docs\n  Print the full manual (also served at /llms.txt).",
 	"schema": "pipeshare schema\n  Print the JSON Schema of dashboard specs.",
@@ -125,7 +125,7 @@ func Run(argv []string) int {
 			return exitOK
 		}
 	}
-	a, err := parse(rest, "f", "file", "n", "limit", "addr", "data", "retain", "buffer")
+	a, err := parse(rest, "f", "file", "n", "limit", "addr", "data", "retain", "buffer", "public-url")
 	if err != nil {
 		return usageErr(err, cmd)
 	}
@@ -139,14 +139,14 @@ func Run(argv []string) int {
 		fmt.Print(spec.Schema)
 		return exitOK
 	case "serve":
-		if err := a.check("addr", "data", "retain"); err != nil {
+		if err := a.check("addr", "data", "retain", "public-url"); err != nil {
 			return usageErr(err, cmd)
 		}
 		retain, err := a.int(1_000_000, "retain")
 		if err != nil {
 			return usageErr(err, cmd)
 		}
-		return runServe(a.str("127.0.0.1:8080", "addr"), a.str(defaultDataDir(), "data"), int64(retain))
+		return runServe(a.str("127.0.0.1:8080", "addr"), a.str(defaultDataDir(), "data"), int64(retain), a.str("", "public-url"))
 	}
 
 	if cmd != "upload" && cmd != "ls" && len(a.pos) == 1 && !store.ValidName(a.pos[0]) {
