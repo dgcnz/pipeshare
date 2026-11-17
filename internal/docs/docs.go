@@ -73,7 +73,7 @@ Several metrics side by side (standard Vega-Lite repeat):
                                   "y": {"field": {"repeat": "repeat"}, "type": "quantitative"},
                                   "color": {"field": "_stream"}}}}}
 
-Panel types and keys (title and window are optional everywhere):
+Panel types and keys (title, id and window are optional everywhere; filter on all but markdown):
   chart     streams, vega        Vega-Lite; window = recent rows per stream (10000, max 100000)
   logs      streams              shows "line"/"msg"/"message", else the row (200)
   table     streams              newest rows first (50)
@@ -89,6 +89,25 @@ Static chart with inline data (no streams), e.g. final results or a baseline:
                                           "y": {"field": "acc", "type": "quantitative"}}}}
 
 With streams, layers may still carry their own inline data (e.g. a reference line).
+
+## Mixed rows and filters
+One stream often mixes row shapes (step rows with loss, eval rows with val_loss, log
+lines with msg). Missing fields are fine; select rows with "filter", a Vega expression
+over datum (same language as Vega-Lite filter transforms). It applies after window,
+so raise window when the matching rows are sparse.
+
+  {"type": "chart", "streams": ["exp-*"], "filter": "isValid(datum.val_loss)", "vega": {...}}
+  {"type": "logs", "streams": ["exp-*"], "filter": "isValid(datum.level)", "window": 5000}
+
+Latest value per run, live (standard Vega-Lite argmax):
+
+  {"type": "chart", "streams": ["exp-*"], "filter": "isValid(datum.val_loss)",
+   "vega": {"transform": [{"aggregate": [{"op": "argmax", "field": "step", "as": "last"}],
+                           "groupby": ["_stream"]},
+                          {"calculate": "datum.last.val_loss", "as": "final_val_loss"}],
+            "mark": "bar",
+            "encoding": {"y": {"field": "_stream", "type": "nominal", "title": "run"},
+                         "x": {"field": "final_val_loss", "type": "quantitative"}}}}
 
 ## Layout
 Panels stack in one column unless the dashboard has a "layout": CSS grid-template-areas,

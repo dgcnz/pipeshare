@@ -101,6 +101,12 @@ can be guessed — GPT-6 Astra review), so they are served **without** the read 
 (like share links), with `Content-Security-Policy: sandbox` and `nosniff` so an uploaded SVG can
 never run script in the pipeshare origin.
 
+**Filter**: optional per-panel `filter`, a Vega expression over `datum` (the language of Vega-Lite
+filter transforms), selecting which rows reach the panel; applied after `window`. Meant for streams
+that mix row shapes (step rows, eval rows, log lines). Compiled in the browser with Vega's own
+expression code generator (expression syntax only, whitelisted functions), the same sandbox Vega
+uses for chart expressions. Compile errors show in the panel; the server does not parse them.
+
 **Layout**: optional dashboard-level `layout` in CSS `grid-template-areas` syntax: one string per
 row, one panel `id` per equal-width cell, `.` for empty. Repeating an id makes that one panel span
 the cells (must be a rectangle). With a layout every panel needs an `id` and must be placed;
@@ -239,6 +245,8 @@ Known gaps:
 - Auto stream view (`/s/<name>`) picks chart fields once at page load and charts every numeric
   field (including ids).
 - No total disk quota for uploads; no asset garbage collection.
+- Spec problems that only show when rendering (bad `filter` expression, invalid Vega-Lite) are not
+  reported back to the CLI; `--dry-run` checks structure only.
 - With `--retain` smaller than a panel's `window`, the live view can hold more rows than a reload
   shows (only with non-default retention; accepted).
 - No release/build tooling (cross-compiled binaries) yet.
@@ -253,6 +261,9 @@ Known gaps:
   windows for now.
 - Snapshot-on-reconnect instead of durable cross-stream replay.
 - Missing data produces warnings, not errors (dashboards may precede their streams).
+- Row selection borrows Vega expressions (`filter`) instead of a custom query syntax; derived values
+  such as "latest value per run" use plain Vega-Lite transforms (`argmax`), documented as a recipe
+  rather than a feature. Both came from watching a fresh agent build a dashboard from raw logs.
 - Layout borrows CSS `grid-template-areas` instead of an invented width vocabulary; Tailwind/CSS
   classes rejected for the spec (see principle 6). An explicit HTML panel remains the escape hatch
   if dashboards ever need full styling control.

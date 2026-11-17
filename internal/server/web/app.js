@@ -38,6 +38,33 @@ function setStatus(text, cls) {
   s.className = `status ${cls || ""}`;
 }
 
+// ---------- row filters ----------
+
+// compileFilter turns a Vega expression (as used in Vega-Lite "filter"
+// transforms) into a row predicate. Vega's code generator only allows
+// expression syntax over `datum` and whitelisted functions, so specs can't
+// run arbitrary script; Vega compiles chart expressions the same way.
+const FILTER_FNS = ["isValid", "isNumber", "isString", "isBoolean", "isDate", "isArray", "isObject",
+  "isRegExp", "indexof", "lastindexof", "slice", "replace", "reverse", "join", "toNumber",
+  "toString", "toBoolean", "toDate", "inrange", "clamp", "pad", "truncate", "format"];
+
+function compileFilter(expr) {
+  const cg = vega.codegenExpression({ allowed: ["datum"], forbidden: [], fieldvar: "datum", globalvar: "_g" });
+  const fns = {};
+  for (const name of FILTER_FNS) {
+    const f = vega.expressionFunction(name);
+    if (typeof f === "function" && !(name in cg.functions)) {
+      fns[name] = f;
+      cg.functions[name] = `_f.${name}`;
+    }
+  }
+  const { code } = cg(vega.parseExpression(expr));
+  const fn = new Function("datum", "_f", "_g", `return (${code});`);
+  return (row) => {
+    try { return !!fn(row, fns, {}); } catch { return false; }
+  };
+}
+
 // ---------- panels ----------
 
 class Panel {
@@ -58,6 +85,15 @@ class Panel {
     this.body = el("div");
     this.card.append(this.body);
     container.append(this.card);
+    this.keep = () => true;
+    if (spec.filter) {
+      try {
+        this.keep = compileFilter(spec.filter);
+      } catch (e) {
+        this.keep = () => false;
+        this.card.append(el("div", { className: "error" }, `filter error: ${e.message}`));
+      }
+    }
   }
 
   matches(stream) { return this.res.some((r) => r.test(stream)); }
@@ -77,7 +113,7 @@ class Panel {
 
   add(rows) {
     for (const row of rows) {
-      if (row._seq <= this.lastSeq(row._stream)) continue;
+      if (row._seq <= this.lastSeq(row._stream) || !this.keep(row)) continue;
       const r = { ...row }; // own copy: Vega transforms mutate tuples in place
       let rs = this.rows.get(r._stream);
       if (!rs) this.rows.set(r._stream, (rs = []));

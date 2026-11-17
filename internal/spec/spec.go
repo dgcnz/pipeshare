@@ -28,6 +28,8 @@ type Panel struct {
 	Vega    json.RawMessage `json:"vega,omitempty"`
 	Text    string          `json:"text,omitempty"`
 	Field   string          `json:"field,omitempty"`
+	// Filter is a Vega expression over `datum`; only matching rows reach the panel.
+	Filter string `json:"filter,omitempty"`
 }
 
 const (
@@ -37,10 +39,10 @@ const (
 
 // panelKeys lists the keys each panel type accepts.
 var panelKeys = map[string][]string{
-	"chart":    {"type", "id", "title", "streams", "window", "vega"},
-	"logs":     {"type", "id", "title", "streams", "window"},
-	"table":    {"type", "id", "title", "streams", "window"},
-	"images":   {"type", "id", "title", "streams", "window", "field"},
+	"chart":    {"type", "id", "title", "streams", "window", "filter", "vega"},
+	"logs":     {"type", "id", "title", "streams", "window", "filter"},
+	"table":    {"type", "id", "title", "streams", "window", "filter"},
+	"images":   {"type", "id", "title", "streams", "window", "filter", "field"},
 	"markdown": {"type", "id", "title", "text"},
 }
 
@@ -50,7 +52,7 @@ var defaultWindow = map[string]int{"chart": DefaultWindow, "logs": 200, "table":
 
 var (
 	dashboardKeys = []string{"title", "panels", "layout"}
-	allPanelKeys  = []string{"type", "id", "title", "streams", "window", "vega", "text", "field"}
+	allPanelKeys  = []string{"type", "id", "title", "streams", "window", "filter", "vega", "text", "field"}
 )
 
 // ServerFields are added to every row by the server.
