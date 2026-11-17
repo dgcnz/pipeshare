@@ -115,3 +115,35 @@ func TestPushAuthFailureIsFatal(t *testing.T) {
 		t.Fatalf("sum=%+v", sum)
 	}
 }
+
+func TestPushRoutesByStreamField(t *testing.T) {
+	c, st := testServer(t, nil)
+	in := `{"_stream":"run-a","step":1,"loss":0.9}` + "\n" +
+		`{"step":1,"_stream":"run-b","loss":0.7}` + "\n" +
+		`{"_stream":"run-a","step":2,"loss":0.8}` + "\n" +
+		`{"step":3}` + "\n" + // missing _stream
+		`{"_stream":"bad name","step":4}` + "\n" +
+		`{"_stream":"run-a","_seq":5}` + "\n" // other reserved field
+	p := &pusher{c: c, stream: "", cap: 10000, wake: make(chan struct{}, 1)}
+	done := make(chan pushSummary)
+	go func() { done <- p.send() }()
+	p.read(strings.NewReader(in))
+	sum := <-done
+	if sum.Sent != 3 || sum.Skipped != 3 || sum.Streams["run-a"] != 2 || sum.Streams["run-b"] != 1 {
+		t.Fatalf("sum=%+v", sum)
+	}
+	rs, _ := st.Recent("run-a", 10, 0, 0)
+	if len(rs) != 2 || string(rs[0].Data) != `{"step":1,"loss":0.9}` || string(rs[1].Data) != `{"step":2,"loss":0.8}` {
+		t.Fatalf("run-a rows: %v", rs)
+	}
+	if rows(t, st, "run-b") != 1 {
+		t.Fatal("run-b missing")
+	}
+}
+
+func TestSplitStreamKeepsOrder(t *testing.T) {
+	s, rest, err := splitStream([]byte(`{"z":1,"_stream":"x","a":{"b":[1,2]},"m":"s"}`))
+	if err != nil || s != "x" || string(rest) != `{"z":1,"a":{"b":[1,2]},"m":"s"}` {
+		t.Fatalf("got %q %s %v", s, rest, err)
+	}
+}

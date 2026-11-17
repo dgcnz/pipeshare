@@ -49,6 +49,11 @@ Event time is whatever the user puts in their object (`step`, `time`, …); `_ts
 number — silently wrapping bad lines would make a broken parser look like a working dashboard.
 The CLI skips (and warns about) bad lines rather than stopping the producer.
 
+**Routing**: `push` without a stream name sends each row to the stream named by its `_stream`
+field (the one `_` field with a meaning on input; removed before storing, other fields keep their
+order). For one process feeding many streams, e.g. a collector polling many runs. Rows from `get`
+output therefore round-trip into `push`.
+
 **Retention**: per-stream cap on rows (default 1,000,000, oldest trimmed). Configurable on `serve`.
 
 **Dashboard**: named spec, stored as JSON, decoupled from streams. A dashboard may reference
@@ -249,8 +254,10 @@ Known gaps:
 - Auto stream view (`/s/<name>`) picks chart fields once at page load and charts every numeric
   field (including ids).
 - No total disk quota for uploads; no asset garbage collection.
-- Spec problems that only show when rendering (bad `filter` expression, invalid Vega-Lite) are not
-  reported back to the CLI; `--dry-run` checks structure only.
+- Spec problems that only show when rendering (bad `filter` expression, invalid Vega-Lite, a panel
+  that ends up with 0 rows) are not reported back to the CLI; `--dry-run` checks structure only.
+  Raised by three agents/reviews so far. **Next**: the page reports render errors and per-panel row
+  counts to the server, and `pipeshare get <dashboard>` shows them.
 - With `--retain` smaller than a panel's `window`, the live view can hold more rows than a reload
   shows (only with non-default retention; accepted).
 - No release/build tooling (cross-compiled binaries) yet.
@@ -281,5 +288,11 @@ Known gaps:
   streams small and the input contract plain JSON.
 - Fail-fast and minimal: build for our own workflow (one server per person), fail with clear errors
   instead of adding flags/fallbacks for hypothetical setups.
+- Agent feedback (dinof collector, 2026-11-17): **adopted** `_stream` routing in `push` (one
+  collector, many streams) and a `stat` + `filter` doc example. **Declined** `groupby` on `stat`:
+  one stream per run/entity is the model (globs, retention, pages, deletion all work per stream);
+  routing removes the cost that pushed toward it. **Declined** upsert keys: streams stay
+  append-only; a polling producer remembers what it sent (or follows files with `tail -F`).
+  Revisit if it keeps coming up. **Planned**: render feedback (below).
 - Rejected: agent-written parser plugins against a protobuf schema (new API to learn, heavy client
   deps, Python-only). `parse.py | pipeshare push` covers it; type-change warnings may come later.

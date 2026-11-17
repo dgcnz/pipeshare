@@ -5,7 +5,7 @@ package docs
 const Help = `pipeshare: pipe JSONL to a live, shareable dashboard.
 
 Usage:
-  cmd | pipeshare push <stream> [--tee]     append stdin (one JSON object per line)
+  cmd | pipeshare push [<stream>] [--tee]   append stdin (one JSON object per line)
   pipeshare apply <name> -f spec.json       create/replace a dashboard [--dry-run]
   pipeshare get <stream|dashboard> [-n N]   fields + last N rows, or a dashboard spec
   pipeshare ls                              list streams and dashboards
@@ -37,7 +37,12 @@ with _ are rejected (the CLI skips them with a warning). If your logs aren't JSO
 
   tail -F train.log | python parse.py | pipeshare push exp-42
 
-Pushing to a new name creates the stream. pipeshare never blocks the producer: if the
+Pushing to a new name creates the stream. One process feeding many streams (e.g. a
+collector for many runs): omit the stream name and give each row a "_stream" field:
+
+  collector.py | pipeshare push          # {"_stream": "run-S01", "epoch": 3, ...}
+
+Use one stream per run/entity: globs (run-*), stat panels and pages work per stream. pipeshare never blocks the producer: if the
 server is unreachable it buffers, retries, and drops the oldest lines when full.
 --tee copies stdin to stdout. Streams keep their newest 1,000,000 rows by default.
 
@@ -105,6 +110,7 @@ panel shows the latest value of each field per stream (rows lacking a field are 
 
   tail -F train.log | python parse.py | python add_converged.py | pipeshare push exp-42
   {"type": "stat", "streams": ["exp-*"], "fields": ["converged", "loss", "step"]}
+  {"type": "stat", "streams": ["exp-*"], "filter": "datum.kind == 'eval'", "fields": ["epoch", "auroc"]}
 
 Latest value per run as a chart (standard Vega-Lite argmax):
 

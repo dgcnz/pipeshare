@@ -97,7 +97,7 @@ func usageErr(err error, cmd string) int {
 }
 
 var cmdHelp = map[string]string{
-	"push":   "cmd | pipeshare push <stream> [--tee] [--buffer N]\n  Append stdin (one JSON object per line) to a stream, creating it if needed.\n  --tee copies stdin to stdout. --buffer is the max lines held while the server\n  is unreachable (default 10000; oldest dropped). Lines > 1 MiB and fields\n  starting with _ are rejected. Summary goes to stderr (--json: stdout).\n  Example: python train.py | pipeshare push exp-42 --tee",
+	"push":   "cmd | pipeshare push [<stream>] [--tee] [--buffer N]\n  Append stdin (one JSON object per line) to a stream, creating it if needed.\n  Without <stream>, each row goes to the stream named by its \"_stream\" field\n  (one collector, many streams).\n  --tee copies stdin to stdout. --buffer is the max lines held while the server\n  is unreachable (default 10000; oldest dropped). Lines > 1 MiB and fields\n  starting with _ are rejected. Summary goes to stderr (--json: stdout).\n  Example: python train.py | pipeshare push exp-42 --tee",
 	"apply":  "pipeshare apply <name> -f spec.json [--dry-run]\n  Create or replace a dashboard (-f - reads stdin). Same name = same URL.\n  Errors reject the spec; warnings (e.g. fields not in the data yet) don't.\n  See `pipeshare docs` for spec examples, `pipeshare schema` for the schema.",
 	"get":    "pipeshare get <stream|dashboard> [-n N]\n  Stream: row count, fields and the last N rows as JSONL (default 5).\n  Dashboard: its URL and spec.",
 	"ls":     "pipeshare ls\n  List streams (rows, fields) and dashboards.",
@@ -163,8 +163,12 @@ func Run(argv []string) int {
 		if err := a.check("tee", "buffer"); err != nil {
 			return usageErr(err, cmd)
 		}
-		if len(a.pos) != 1 {
-			return usageErr(fmt.Errorf("push takes exactly one stream name"), cmd)
+		if len(a.pos) > 1 {
+			return usageErr(fmt.Errorf("push takes at most one stream name"), cmd)
+		}
+		stream := ""
+		if len(a.pos) == 1 {
+			stream = a.pos[0]
 		}
 		buf, err := a.int(10000, "buffer")
 		if err != nil {
@@ -173,7 +177,7 @@ func Run(argv []string) int {
 		if asJSON && a.has("tee") {
 			return usageErr(fmt.Errorf("--json and --tee both write to stdout; use one"), cmd)
 		}
-		return runPush(c, a.pos[0], a.has("tee"), buf, asJSON)
+		return runPush(c, stream, a.has("tee"), buf, asJSON)
 	case "apply":
 		if err := a.check("f", "file", "dry-run"); err != nil {
 			return usageErr(err, cmd)
