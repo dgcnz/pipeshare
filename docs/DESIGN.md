@@ -22,6 +22,11 @@ than existing tools (see §9).
 3. **No imposed workflow.** No project/run hierarchy; pushing to a new name creates the stream.
 4. **Idempotent and safe to retry.** `apply` is keyed by name; every write supports `--dry-run`.
 5. **Never break the producer.** pipeshare must not block or kill the process feeding it.
+6. **Invent only for data binding; borrow standards for presentation.** pipeshare's own concepts
+   are about which rows reach which panel (`streams`, `window`, panel types). Anything
+   presentational uses an existing standard verbatim: Vega-Lite (charts), Markdown (text), CSS
+   `grid-template-areas` (layout). No home-made styling vocabulary (e.g. `width: "third"`), and
+   no free-form CSS/Tailwind classes (unvalidatable, need a runtime, leak toward arbitrary HTML).
 
 ## 3. Data model
 
@@ -95,6 +100,13 @@ txt, ≤ 100 MiB. Asset URLs contain a random id (not a content hash: hashes of 
 can be guessed — GPT-6 Astra review), so they are served **without** the read key
 (like share links), with `Content-Security-Policy: sandbox` and `nosniff` so an uploaded SVG can
 never run script in the pipeshare origin.
+
+**Layout**: optional dashboard-level `layout` in CSS `grid-template-areas` syntax: one string per
+row, one panel `id` per equal-width cell, `.` for empty. Repeating an id makes that one panel span
+the cells (must be a rectangle). With a layout every panel needs an `id` and must be placed;
+without one, panels stack in a single column. Narrow screens stack in panel order. Column widths
+are always equal (no `grid-template-columns`); proportions come from repetition (`"a b b"`).
+Single-view charts without `width` fill their panel; height is Vega-Lite's (`height`, default 300).
 
 **Validation** (`apply`, also with `--dry-run`):
 - *Errors* (reject): bad JSON, unknown panel type, missing/invalid fields of the wrapper,
@@ -241,6 +253,9 @@ Known gaps:
   windows for now.
 - Snapshot-on-reconnect instead of durable cross-stream replay.
 - Missing data produces warnings, not errors (dashboards may precede their streams).
+- Layout borrows CSS `grid-template-areas` instead of an invented width vocabulary; Tailwind/CSS
+  classes rejected for the spec (see principle 6). An explicit HTML panel remains the escape hatch
+  if dashboards ever need full styling control.
 - Static content needs no special mode: a stream pushed once is static; charts may carry inline data.
 - Files are uploaded separately and referenced by path from rows (not embedded in JSONL), keeping
   streams small and the input contract plain JSON.

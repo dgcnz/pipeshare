@@ -46,4 +46,9 @@ ul.index .meta { color: var(--muted); font-size: 12px; margin-left: 8px; }
 .media-grid figure { margin: 0; }
 .media-grid img, .media-grid video { width: 100%; display: block; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); }
 .media-grid figcaption { font: 11px var(--mono); color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; }
+/* Dashboard layouts stack in panel order on narrow screens. */
+@media (max-width: 800px) {
+  main.grid-layout { grid-template-areas: none !important; grid-template-columns: minmax(0, 1fr) !important; }
+  main.grid-layout > .card { grid-area: auto !important; }
+}
 @media (max-width: 600px) { header, main { padding-left: 16px; padding-right: 16px; } }

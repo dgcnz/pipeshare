@@ -90,6 +90,22 @@ Static chart with inline data (no streams), e.g. final results or a baseline:
 
 With streams, layers may still carry their own inline data (e.g. a reference line).
 
+## Layout
+Panels stack in one column unless the dashboard has a "layout": CSS grid-template-areas,
+one string per row, one panel id per equal-width cell, "." for an empty cell. Repeating an
+id makes that ONE panel span those cells (it must form a rectangle); every panel needs an
+"id" and must be placed. Narrow screens stack panels in order.
+
+  {"layout": ["notes loss loss",
+              "logs  loss loss"],
+   "panels": [{"id": "notes", "type": "markdown", "text": "..."},
+              {"id": "loss", "type": "chart", "streams": ["exp-*"], "vega": {...}},
+              {"id": "logs", "type": "logs", "streams": ["exp-42"]}]}
+
+Here notes and logs are 1/3 wide; loss is 2/3 wide and spans both rows.
+
+Charts without "width" fill their panel; height is Vega-Lite's ("height", default 300).
+
 ## Files: images, videos, CSV
   pipeshare upload sample.png        # prints a path like /a/3f2c....png
 

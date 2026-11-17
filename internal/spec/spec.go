@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -13,10 +14,14 @@ import (
 type Dashboard struct {
 	Title  string  `json:"title,omitempty"`
 	Panels []Panel `json:"panels"`
+	// Layout uses CSS grid-template-areas syntax: one string per row, one
+	// panel id per equal-width cell; repeating an id makes that panel span cells.
+	Layout []string `json:"layout,omitempty"`
 }
 
 type Panel struct {
 	Type    string          `json:"type"`
+	ID      string          `json:"id,omitempty"`
 	Title   string          `json:"title,omitempty"`
 	Streams []string        `json:"streams,omitempty"`
 	Window  int             `json:"window,omitempty"`
@@ -32,11 +37,11 @@ const (
 
 // panelKeys lists the keys each panel type accepts.
 var panelKeys = map[string][]string{
-	"chart":    {"type", "title", "streams", "window", "vega"},
-	"logs":     {"type", "title", "streams", "window"},
-	"table":    {"type", "title", "streams", "window"},
-	"images":   {"type", "title", "streams", "window", "field"},
-	"markdown": {"type", "title", "text"},
+	"chart":    {"type", "id", "title", "streams", "window", "vega"},
+	"logs":     {"type", "id", "title", "streams", "window"},
+	"table":    {"type", "id", "title", "streams", "window"},
+	"images":   {"type", "id", "title", "streams", "window", "field"},
+	"markdown": {"type", "id", "title", "text"},
 }
 
 var panelTypes = []string{"chart", "logs", "table", "images", "markdown"}
@@ -44,8 +49,8 @@ var panelTypes = []string{"chart", "logs", "table", "images", "markdown"}
 var defaultWindow = map[string]int{"chart": DefaultWindow, "logs": 200, "table": 50, "images": 12}
 
 var (
-	dashboardKeys = []string{"title", "panels"}
-	allPanelKeys  = []string{"type", "title", "streams", "window", "vega", "text", "field"}
+	dashboardKeys = []string{"title", "panels", "layout"}
+	allPanelKeys  = []string{"type", "id", "title", "streams", "window", "vega", "text", "field"}
 )
 
 // ServerFields are added to every row by the server.
@@ -143,7 +148,78 @@ func Parse(raw []byte) (*Dashboard, []Error) {
 			errs = append(errs, Error{Path: at + ".streams", Msg: msg})
 		}
 	}
+	errs = append(errs, checkLayout(&d)...)
 	return &d, errs
+}
+
+var idRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)
+
+// checkLayout validates panel ids and the CSS grid-template-areas layout.
+func checkLayout(d *Dashboard) []Error {
+	var errs []Error
+	ids := map[string]int{}
+	for i, p := range d.Panels {
+		if p.ID == "" {
+			if len(d.Layout) > 0 {
+				errs = append(errs, Error{Path: fmt.Sprintf("panels[%d].id", i), Msg: "required when the dashboard has a layout"})
+			}
+			continue
+		}
+		if !idRe.MatchString(p.ID) {
+			errs = append(errs, Error{Path: fmt.Sprintf("panels[%d].id", i), Msg: fmt.Sprintf("invalid id %q (letters, digits, _ and -; not starting with a digit)", p.ID)})
+		} else if j, dup := ids[p.ID]; dup {
+			errs = append(errs, Error{Path: fmt.Sprintf("panels[%d].id", i), Msg: fmt.Sprintf("duplicate id %q (also panels[%d])", p.ID, j)})
+		}
+		ids[p.ID] = i
+	}
+	if len(d.Layout) == 0 {
+		return errs
+	}
+	known := sortedKeys(ids)
+	type box struct{ r0, r1, c0, c1, cells int }
+	boxes := map[string]*box{}
+	cols := -1
+	for r, row := range d.Layout {
+		cells := strings.Fields(row)
+		at := fmt.Sprintf("layout[%d]", r)
+		if cols == -1 {
+			cols = len(cells)
+		} else if len(cells) != cols {
+			errs = append(errs, Error{Path: at, Msg: fmt.Sprintf("has %d cells but layout[0] has %d; every row needs the same number (use . for an empty cell)", len(cells), cols)})
+			continue
+		}
+		for c, name := range cells {
+			if name == "." {
+				continue
+			}
+			if _, ok := ids[name]; !ok {
+				errs = append(errs, Error{Path: at, Msg: fmt.Sprintf("unknown panel id %q%s", name, didYouMean(name, known))})
+				continue
+			}
+			b := boxes[name]
+			if b == nil {
+				b = &box{r, r, c, c, 0}
+				boxes[name] = b
+			}
+			b.r0, b.r1, b.c0, b.c1 = min(b.r0, r), max(b.r1, r), min(b.c0, c), max(b.c1, c)
+			b.cells++
+		}
+	}
+	if cols == 0 {
+		errs = append(errs, Error{Path: "layout", Msg: "rows must not be empty"})
+	}
+	for _, name := range sortedKeys(boxes) {
+		b := boxes[name]
+		if b.cells != (b.r1-b.r0+1)*(b.c1-b.c0+1) {
+			errs = append(errs, Error{Path: "layout", Msg: fmt.Sprintf("%q must cover a rectangle of cells (repeated cells of one id merge into one panel)", name)})
+		}
+	}
+	for _, id := range known {
+		if boxes[id] == nil {
+			errs = append(errs, Error{Path: "layout", Msg: fmt.Sprintf("panel %q is not placed in the layout", id)})
+		}
+	}
+	return errs
 }
 
 // Warnings checks the fields referenced by chart panels against the fields

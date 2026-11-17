@@ -94,3 +94,36 @@ func TestInlineLayerAndImageWarnings(t *testing.T) {
 		t.Errorf("missing images field warning:\n%s", got)
 	}
 }
+
+func TestLayout(t *testing.T) {
+	ok := `{"layout":["notes loss loss","logs logs ."],"panels":[
+		{"type":"markdown","id":"notes","text":"x"},
+		{"type":"logs","id":"logs","streams":["a"]},
+		{"type":"chart","id":"loss","streams":["a"],"vega":{"mark":"line"}}]}`
+	if _, errs := Parse([]byte(ok)); len(errs) != 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+	bad := `{"layout":["a b a","a b","c c c"],"panels":[
+		{"type":"markdown","id":"a","text":"x"},
+		{"type":"markdown","id":"b","text":"x"},
+		{"type":"markdown","text":"x"},
+		{"type":"markdown","id":"b","text":"x"},
+		{"type":"markdown","id":"z","text":"x"}]}`
+	_, errs := Parse([]byte(bad))
+	all := ""
+	for _, e := range errs {
+		all += e.String() + "\n"
+	}
+	for _, want := range []string{
+		"layout[1]: has 2 cells but layout[0] has 3",
+		`layout[2]: unknown panel id "c"`,
+		`"a" must cover a rectangle`,
+		"panels[2].id: required when the dashboard has a layout",
+		`panels[3].id: duplicate id "b"`,
+		`panel "z" is not placed in the layout`,
+	} {
+		if !strings.Contains(all, want) {
+			t.Errorf("missing %q in:\n%s", want, all)
+		}
+	}
+}

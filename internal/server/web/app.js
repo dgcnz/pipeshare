@@ -50,6 +50,7 @@ class Panel {
     this.pendingAdd = [];
     this.pendingRemove = [];
     this.card = el("section", { className: "card" });
+    if (spec.id) this.card.style.gridArea = spec.id;
     const title = spec.title || "";
     if (title || this.streams.length) {
       this.card.append(el("h2", {}, title, " ", el("span", { className: "sub" }, this.streams.join(", "))));
@@ -253,6 +254,13 @@ async function render(spec) {
   document.title = `${spec.title || "dashboard"} · pipeshare`;
   $("#title").textContent = spec.title || "";
   const main = $("#main");
+  if (spec.layout && spec.layout.length) {
+    // The layout is CSS grid-template-areas verbatim (validated on apply).
+    const rows = spec.layout.map((r) => r.trim().split(/\s+/));
+    main.classList.add("grid-layout");
+    main.style.gridTemplateAreas = rows.map((r) => `"${r.join(" ")}"`).join(" ");
+    main.style.gridTemplateColumns = `repeat(${rows[0].length}, minmax(0, 1fr))`;
+  }
   const panels = spec.panels.map((ps) => new (PANELS[ps.type])(ps, main));
   await Promise.all(panels.map((p) => p.init()));
 

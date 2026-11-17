@@ -6,6 +6,10 @@
   "required": ["panels"],
   "properties": {
     "title": {"type": "string"},
+    "layout": {
+      "type": "array", "minItems": 1, "items": {"type": "string"},
+      "description": "Optional CSS grid-template-areas: one string per row, one panel id per equal-width cell, . for an empty cell. Repeating an id makes that one panel span those cells (must form a rectangle). Every panel needs an id and must be placed. Without layout, panels stack in one column."
+    },
     "panels": {
       "type": "array",
       "minItems": 1,
@@ -16,6 +20,7 @@
         "properties": {
           "type": {"enum": ["chart", "logs", "table", "images", "markdown"]},
           "title": {"type": "string"},
+          "id": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$", "description": "name used in layout"},
           "streams": {
             "type": "array",
             "minItems": 1,
