@@ -263,6 +263,9 @@ Known gaps:
   windows for now.
 - Snapshot-on-reconnect instead of durable cross-stream replay.
 - Missing data produces warnings, not errors (dashboards may precede their streams).
+- `stat` shows strings as badges colored by a fixed list of common status words, matched on the
+  first word (green done/ok/…, amber running/pending/…, red failed/error/…, grey stopped/…;
+  others neutral). Display-only, not in the spec or `pipeshare docs`; producers just push words.
 - Status/convergence: conditions are computed by the producer's script and pushed as plain fields
   (e.g. `converged: true`); the `stat` panel only shows latest values. No thresholds or color rules
   in the spec (that would be invented presentation logic).
