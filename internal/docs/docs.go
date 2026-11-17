@@ -22,7 +22,8 @@ Examples:
   pipeshare apply losses -f losses.json
 
 Global flags: --json (machine-readable output)
-Env: PIPESHARE_URL (default http://127.0.0.1:8080), PIPESHARE_TOKEN
+Setup: none on the machine running ` + "`pipeshare serve`" + ` (it writes ~/.config/pipeshare/server.json);
+elsewhere set PIPESHARE_URL and PIPESHARE_TOKEN.
 `
 
 // Manual is printed by `pipeshare docs` and served at /llms.txt. Keep under ~2k tokens.
@@ -31,22 +32,21 @@ const Manual = `# pipeshare
 Pipe JSONL into named streams; describe dashboards declaratively; get a stable live URL.
 
 ## Pushing data
-Input is one JSON object per line. Non-JSON lines are rejected (the CLI skips them
-with a warning). If your logs aren't JSON, write a small script that converts them:
+Input is one JSON object per line. Non-JSON lines, lines over 1 MiB and fields starting
+with _ are rejected (the CLI skips them with a warning). If your logs aren't JSON, write a small script that converts them:
 
   tail -F train.log | python parse.py | pipeshare push exp-42
 
 Pushing to a new name creates the stream. pipeshare never blocks the producer: if the
 server is unreachable it buffers, retries, and drops the oldest lines when full.
---tee copies stdin to stdout. Plain curl works too:
-
-  curl --data-binary @data.jsonl $PIPESHARE_URL/api/streams/exp-42
+--tee copies stdin to stdout. Streams keep their newest 1,000,000 rows by default.
 
 Every row gets server fields: _stream (name), _seq (per-stream counter), _ts (ingest time).
 Use ` + "`pipeshare get <stream>`" + ` to see a stream's fields and recent rows.
 
 ## Dashboards
-A dashboard is JSON with a list of panels. Each panel selects streams by name or glob.
+A dashboard is JSON with a list of panels. Each panel selects streams by name or glob
+(* and ? only).
 Chart panels contain a plain Vega-Lite spec WITHOUT "data": rows from all matched streams
 are injected as one dataset. Color by _stream to compare streams.
 
@@ -74,7 +74,7 @@ Several metrics side by side (standard Vega-Lite repeat):
                                   "color": {"field": "_stream"}}}}}
 
 Panel types and keys (title and window are optional everywhere):
-  chart     streams, vega        Vega-Lite; window = recent rows per stream (10000)
+  chart     streams, vega        Vega-Lite; window = recent rows per stream (10000, max 100000)
   logs      streams              shows "line"/"msg"/"message", else the row (200)
   table     streams              newest rows first (50)
   images    streams, field       image/video grid from a URL field, default "image" (12)
@@ -115,9 +115,11 @@ Commands print one line by default, e.g. "ok losses http://host/d/losses". Add -
 machine-readable output. Exit codes: 0 ok, 1 usage/validation error, 2 server unreachable.
 
 ## Server
-  pipeshare serve --addr 0.0.0.0:8080 --data ./pipeshare-data
+  pipeshare serve                        # localhost:8080, data in ~/.local/share/pipeshare
+  pipeshare serve --addr 0.0.0.0:8080    # reachable from other machines (e.g. compute nodes)
 
-On localhost no auth is needed. On any other address, serve prints a write token
-(set PIPESHARE_TOKEN on clients) and a read key; printed URLs include the read key
-(?k=...) so they can be shared read-only.
+Auth is always on. serve writes the URL and write token to ~/.config/pipeshare/server.json
+(readable only by you), which the CLI reads automatically, also on machines that share your
+home directory. Elsewhere set PIPESHARE_URL and PIPESHARE_TOKEN. Page URLs printed by the
+CLI include a read key (?k=...), so they can be shared read-only.
 `

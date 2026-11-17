@@ -39,9 +39,10 @@ collide with user fields:
 
 Event time is whatever the user puts in their object (`step`, `time`, …); `_ts` is ingestion time.
 
-**Input contract**: one JSON *object* per line. Blank lines are skipped. Anything else is rejected
-with the line number — silently wrapping bad lines would make a broken parser look like a working
-dashboard.
+**Input contract**: one JSON *object* per line, at most 1 MiB, with no field names starting with
+`_` (reserved for server fields). Blank lines are skipped. Anything else is rejected with the line
+number — silently wrapping bad lines would make a broken parser look like a working dashboard.
+The CLI skips (and warns about) bad lines rather than stopping the producer.
 
 **Retention**: per-stream cap on rows (default 1,000,000, oldest trimmed). Configurable on `serve`.
 
@@ -121,9 +122,15 @@ never run script in the pipeshare origin.
 
 Errors are JSON `{"error": "...", "hint": "..."}` with an actionable hint.
 
-**Live updates**: SSE. On (re)connect the browser fetches a fresh bounded snapshot, then applies
-SSE rows with `_seq` greater than what it has (per stream). No cross-stream replay cursor — simpler
-and good enough. One SSE connection per page.
+**Live updates**: SSE. The browser subscribes first and, on every (re)connect, buffers live events
+while it fetches a bounded snapshot, then applies the buffered rows with `_seq` greater than what it
+has (per stream). No cross-stream replay cursor. One SSE connection per page. The server publishes
+inside the store's write lock, so subscribers see each stream's batches in commit order. Deleting
+a stream sends a `reset` event so open pages accept the recreated stream (whose `_seq` restarts).
+`_ts` has a fixed width so it sorts correctly as a string.
+
+**Limits**: `/api/rows` rejects requests over 200k rows (streams × window); SSE writes have
+deadlines; the CLI batches at most 1000 lines / 4 MiB per request (server limit 32 MiB).
 
 **Idempotent ingest**: the CLI sends `Pipeshare-Batch: <producer-id>:<n>`. The server remembers
 recent batch keys per stream and acknowledges duplicates without re-inserting. Plain `curl` without
@@ -143,7 +150,8 @@ pipeshare docs                            # whole manual, < 2k tokens
 pipeshare schema                          # JSON Schema of the dashboard spec
 ```
 
-- Config from env: `PIPESHARE_URL` (default `http://127.0.0.1:8080`), `PIPESHARE_TOKEN`.
+- Config: `PIPESHARE_URL`/`PIPESHARE_TOKEN`, else `~/.config/pipeshare/server.json` (see §7).
+- Data dir default: `~/.local/share/pipeshare` (absolute path printed by `serve`).
 - Default output is one line, e.g. `ok exp-42 1532 rows http://host/s/exp-42`; `--json` for machines.
 - No interactive prompts. Exit codes: 0 ok, 1 usage/validation error, 2 server unreachable.
 - `push` behaviour when the server is down: keep a bounded in-memory buffer (default 10k lines),
@@ -151,14 +159,19 @@ pipeshare schema                          # JSON Schema of the dashboard spec
   long** (a blocked pipe can stall a training job). On stdin EOF, flush with a timeout and exit.
 - `--tee` copies stdin to stdout so the user still sees their logs.
 
-## 7. Auth (MVP)
+## 7. Auth
 
-- Bound to localhost (default): no auth.
-- Bound to anything else: `serve` generates a **write token** and a **read key**, persisted in the
-  data dir and printed at startup. Writes require `Authorization: Bearer <token>`
-  (`PIPESHARE_TOKEN`). Pages and reads require `?k=<read key>` (or the write token); URLs printed by
-  the CLI include it, so a URL is shareable read-only.
-- Later: per-stream / prefix-scoped tokens, revocable share links.
+- **Always on**, including localhost: cluster login nodes are shared, and without a token any
+  website could POST to a local server (no CORS preflight for simple requests) or read it via
+  DNS rebinding.
+- `serve` creates a **write token** and a **read key** (persisted in `<data>/auth.json`) and writes
+  `~/.config/pipeshare/server.json` (mode 0600) with the URL and token. The CLI uses
+  `PIPESHARE_URL`/`PIPESHARE_TOKEN` if set, else that file; on clusters with a shared home
+  directory compute nodes therefore need no setup. Missing/mismatched config fails with a hint.
+- Writes require `Authorization: Bearer <token>`. Pages and reads require `?k=<read key>` (or the
+  token); URLs printed by the CLI include it, so a URL is shareable read-only.
+- One server per person is the supported setup; no per-server token mapping, no opt-out flag.
+- Later (if needed): key rotation, per-stream / prefix-scoped tokens.
 
 ## 8. Stack
 
@@ -198,10 +211,14 @@ wall time. Compare against Trackio and a "write your own HTML" baseline.
 - [x] M3.5 richer dashboards: markdown panels, inline/static chart data, file uploads, images panel
 - [ ] M4 agent eval harness and first results
 
-Known gaps after the first scaffold:
-- Auto stream view (`/s/<name>`) picks chart fields once at page load; fields that appear later
-  need a reload. The first repeated chart's y-axis title is clipped.
-- No integration test for `push` (buffer overflow, idempotent retry) beyond manual runs.
+- [x] Review fixes (fresh-eyes code review): byte-capped batches, reserved `_` fields, ordered
+  publish, subscribe-then-snapshot, per-panel row copies, stream reset events, fixed-width `_ts`,
+  always-on auth, request/row limits, glob syntax limited to `*`/`?`, push integration tests.
+
+Known gaps:
+- Auto stream view (`/s/<name>`) picks chart fields once at page load and charts every numeric
+  field (including ids).
+- No total disk quota for uploads; no asset garbage collection.
 - No release/build tooling (cross-compiled binaries) yet.
 
 ## 12. Decision log
@@ -217,5 +234,7 @@ Known gaps after the first scaffold:
 - Static content needs no special mode: a stream pushed once is static; charts may carry inline data.
 - Files are uploaded separately and referenced by path from rows (not embedded in JSONL), keeping
   streams small and the input contract plain JSON.
+- Fail-fast and minimal: build for our own workflow (one server per person), fail with clear errors
+  instead of adding flags/fallbacks for hypothetical setups.
 - Rejected: agent-written parser plugins against a protobuf schema (new API to learn, heavy client
   deps, Python-only). `parse.py | pipeshare push` covers it; type-change warnings may come later.

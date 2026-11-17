@@ -99,8 +99,8 @@ func Parse(raw []byte) (*Dashboard, []Error) {
 			continue
 		}
 		for j, s := range p.Streams {
-			if _, err := path.Match(s, ""); err != nil || s == "" {
-				errs = append(errs, Error{Path: fmt.Sprintf("%s.streams[%d]", at, j), Msg: fmt.Sprintf("invalid stream pattern %q", s)})
+			if _, err := path.Match(s, ""); err != nil || s == "" || strings.ContainsAny(s, `[]\`) {
+				errs = append(errs, Error{Path: fmt.Sprintf("%s.streams[%d]", at, j), Msg: fmt.Sprintf("invalid stream pattern %q (only * and ? are supported)", s)})
 			}
 		}
 		if p.Window < 0 || p.Window > MaxWindow {

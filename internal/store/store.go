@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,7 +19,14 @@ import (
 var nameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
 // ValidName reports whether s is a valid stream or dashboard name.
-func ValidName(s string) bool { return nameRe.MatchString(s) }
+func ValidName(s string) bool { return nameRe.MatchString(s) && s != "." && s != ".." }
+
+// MaxLine is the largest accepted JSONL line. Big payloads (images, files)
+// belong in uploaded assets, referenced from rows by URL.
+const MaxLine = 1 << 20
+
+// tsFormat has a fixed width so timestamps sort correctly as strings.
+const tsFormat = "2006-01-02T15:04:05.000000Z"
 
 var ErrNotFound = errors.New("not found")
 
@@ -134,6 +142,9 @@ func ParseLine(line []byte) (compact []byte, keys []string, err error) {
 	if len(line) == 0 {
 		return nil, nil, nil
 	}
+	if len(line) > MaxLine {
+		return nil, nil, fmt.Errorf("line longer than %d bytes; upload large content with `pipeshare upload` and push its URL", MaxLine)
+	}
 	if line[0] != '{' {
 		return nil, nil, errors.New("expected a JSON object (one per line)")
 	}
@@ -146,6 +157,9 @@ func ParseLine(line []byte) (compact []byte, keys []string, err error) {
 		return nil, nil, err
 	}
 	for k := range obj {
+		if strings.HasPrefix(k, "_") {
+			return nil, nil, fmt.Errorf("field %q: names starting with _ are reserved for server fields (_stream, _seq, _ts)", k)
+		}
 		keys = append(keys, k)
 	}
 	return b.Bytes(), keys, nil
@@ -180,7 +194,9 @@ type AppendResult struct {
 
 // Append adds objects to a stream, creating it if needed. If batchKey is
 // non-empty and was already applied to this stream, nothing is inserted.
-func (s *Store) Append(stream string, objs [][]byte, keys map[string]bool, batchKey string) (*AppendResult, error) {
+// onCommit (optional) runs with the new rows after commit while the write lock
+// is still held, so live subscribers see batches in commit order.
+func (s *Store) Append(stream string, objs [][]byte, keys map[string]bool, batchKey string, onCommit func([]Row)) (*AppendResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
@@ -206,7 +222,7 @@ func (s *Store) Append(stream string, objs [][]byte, keys map[string]bool, batch
 		}
 	}
 
-	ts := time.Now().UTC().Format(time.RFC3339Nano)
+	ts := time.Now().UTC().Format(tsFormat)
 	ins, err := tx.Prepare(`INSERT INTO records(stream, seq, ts, data) VALUES (?,?,?,?)`)
 	if err != nil {
 		return nil, err
@@ -252,6 +268,9 @@ func (s *Store) Append(stream string, objs [][]byte, keys map[string]bool, batch
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
+	}
+	if onCommit != nil && len(rows) > 0 {
+		onCommit(rows)
 	}
 	return &AppendResult{Accepted: len(objs), LastSeq: lastSeq, Rows: rows}, nil
 }
@@ -365,7 +384,9 @@ func MatchAny(patterns []string, name string) bool {
 	return false
 }
 
-func (s *Store) DeleteStream(name string) error {
+// DeleteStream removes a stream; onDelete runs under the write lock so no
+// append to a recreated stream can be published before it.
+func (s *Store) DeleteStream(name string, onDelete func()) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	res, err := s.db.Exec(`DELETE FROM streams WHERE name=?`, name)
@@ -374,6 +395,9 @@ func (s *Store) DeleteStream(name string) error {
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
+	}
+	if onDelete != nil {
+		onDelete()
 	}
 	return nil
 }

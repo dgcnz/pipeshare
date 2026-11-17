@@ -1,0 +1,117 @@
+package cli
+
+import (
+	"bytes"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"pipeshare/internal/server"
+	"pipeshare/internal/store"
+)
+
+// testServer runs a real pipeshare server; wrap can intercept requests.
+func testServer(t *testing.T, wrap func(http.Handler) http.Handler) (*client, *store.Store) {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	h := server.New(st, "wtok", "rkey", t.TempDir()).Handler()
+	if wrap != nil {
+		h = wrap(h)
+	}
+	ts := httptest.NewServer(h)
+	t.Cleanup(ts.Close)
+	return &client{base: ts.URL, token: "wtok", http: ts.Client()}, st
+}
+
+func runPusher(c *client, stream, input string) pushSummary {
+	p := &pusher{c: c, stream: stream, cap: 10000, wake: make(chan struct{}, 1)}
+	done := make(chan pushSummary)
+	go func() { done <- p.send() }()
+	p.read(strings.NewReader(input))
+	return <-done
+}
+
+func rows(t *testing.T, st *store.Store, stream string) int64 {
+	t.Helper()
+	info, err := st.Stream(stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Rows
+}
+
+func TestPushBatchesByBytes(t *testing.T) {
+	var mu sync.Mutex
+	maxBody := 0
+	c, st := testServer(t, func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			maxBody = max(maxBody, int(r.ContentLength))
+			mu.Unlock()
+			h.ServeHTTP(w, r)
+		})
+	})
+	// 60 lines of ~600 KB = ~36 MB: more than one 32 MiB request if batched by count.
+	var in bytes.Buffer
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&in, `{"i":%d,"blob":"%s"}`+"\n", i, strings.Repeat("x", 600_000))
+	}
+	sum := runPusher(c, "big", in.String())
+	if sum.Error != "" || sum.Sent != 60 || rows(t, st, "big") != 60 {
+		t.Fatalf("sum=%+v rows=%d", sum, rows(t, st, "big"))
+	}
+	if maxBody > batchBytes+store.MaxLine {
+		t.Fatalf("request of %d bytes exceeds batch cap", maxBody)
+	}
+}
+
+func TestPushSkipsInvalidAndOversizedLines(t *testing.T) {
+	c, st := testServer(t, nil)
+	in := `{"a":1}` + "\nnot json\n" + `{"_seq":5}` + "\n" + `{"x":"` + strings.Repeat("y", store.MaxLine+10) + `"}` + "\n" + `{"a":2}` + "\n"
+	sum := runPusher(c, "s", in)
+	if sum.Sent != 2 || sum.Skipped != 3 || sum.Error != "" || rows(t, st, "s") != 2 {
+		t.Fatalf("sum=%+v", sum)
+	}
+}
+
+func TestPushRetryIsIdempotent(t *testing.T) {
+	var mu sync.Mutex
+	failed := false
+	c, st := testServer(t, func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			first := !failed && r.Method == "POST"
+			failed = failed || first
+			mu.Unlock()
+			if first {
+				// Store the batch, then lose the response: the client must retry
+				// and the server must not store it twice.
+				h.ServeHTTP(httptest.NewRecorder(), r)
+				http.Error(w, "boom", 502)
+				return
+			}
+			h.ServeHTTP(w, r)
+		})
+	})
+	sum := runPusher(c, "r", "{\"a\":1}\n{\"a\":2}\n")
+	if sum.Sent != 2 || rows(t, st, "r") != 2 {
+		t.Fatalf("sum=%+v rows=%d", sum, rows(t, st, "r"))
+	}
+}
+
+func TestPushAuthFailureIsFatal(t *testing.T) {
+	c, _ := testServer(t, nil)
+	c.token = "wrong"
+	sum := runPusher(c, "a", "{\"a\":1}\n")
+	if !strings.Contains(sum.Error, "unauthorized") || sum.Unsent != 1 {
+		t.Fatalf("sum=%+v", sum)
+	}
+}

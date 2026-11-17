@@ -18,6 +18,7 @@ import (
 
 const (
 	batchLines    = 1000
+	batchBytes    = 4 << 20 // well under the server's 32 MiB request limit
 	flushEvery    = 500 * time.Millisecond
 	drainTimeout  = 10 * time.Second
 	maxLineWarns  = 5
@@ -64,9 +65,12 @@ func runPush(c *client, stream string, tee bool, bufCap int, asJSON bool) int {
 	p.read(os.Stdin)
 	sum := <-done
 
+	if sum.Sent == 0 && sum.Error == "" && sum.Unsent == 0 {
+		sum.Error = "no valid JSON rows on stdin"
+	}
 	if asJSON {
 		b, _ := json.Marshal(sum)
-		fmt.Fprintln(os.Stderr, string(b))
+		fmt.Println(string(b))
 	} else {
 		msg := fmt.Sprintf("ok %s %d rows sent", stream, sum.Sent)
 		if sum.Error != "" || sum.Unsent > 0 {
@@ -98,17 +102,34 @@ func runPush(c *client, stream string, tee bool, bufCap int, asJSON bool) int {
 func (p *pusher) read(r io.Reader) {
 	br := bufio.NewReaderSize(r, 1<<16)
 	out := bufio.NewWriter(os.Stdout)
+	var line []byte
+	tooLong := false
 	for {
-		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
-			if p.tee {
-				out.Write(line)
-				if br.Buffered() == 0 {
-					out.Flush()
-				}
+		// ReadSlice returns chunks of at most the buffer size, so memory per
+		// line stays bounded even if a producer never writes a newline.
+		chunk, err := br.ReadSlice('\n')
+		if p.tee && len(chunk) > 0 {
+			out.Write(chunk)
+			if br.Buffered() == 0 {
+				out.Flush()
 			}
+		}
+		if !tooLong {
+			if len(line)+len(chunk) > store.MaxLine+1 {
+				tooLong, line = true, nil
+			} else {
+				line = append(line, chunk...)
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if tooLong {
+			p.skip(fmt.Errorf("line longer than %d bytes; upload large content with `pipeshare upload`", store.MaxLine))
+		} else if len(line) > 0 {
 			p.add(line)
 		}
+		line, tooLong = nil, false
 		if err != nil {
 			break
 		}
@@ -120,18 +141,30 @@ func (p *pusher) read(r io.Reader) {
 	p.signal()
 }
 
+// skip records an invalid line; the producer is never stopped for bad input.
+func (p *pusher) skip(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lines++
+	p.skipLocked(err)
+}
+
+func (p *pusher) skipLocked(err error) {
+	p.skipped++
+	if p.skipped <= maxLineWarns {
+		fmt.Fprintf(os.Stderr, "pipeshare: line %d skipped: %v\n", p.lines, err)
+	} else if p.skipped == maxLineWarns+1 {
+		fmt.Fprintln(os.Stderr, "pipeshare: more invalid lines; further warnings suppressed")
+	}
+}
+
 func (p *pusher) add(line []byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.lines++
 	obj, _, err := store.ParseLine(line)
 	if err != nil {
-		p.skipped++
-		if p.skipped <= maxLineWarns {
-			fmt.Fprintf(os.Stderr, "pipeshare: line %d skipped: %v\n", p.lines, err)
-		} else if p.skipped == maxLineWarns+1 {
-			fmt.Fprintln(os.Stderr, "pipeshare: more invalid lines; further warnings suppressed")
-		}
+		p.skipLocked(err)
 		return
 	}
 	if obj == nil {
@@ -161,7 +194,11 @@ func (p *pusher) signal() {
 func (p *pusher) take() (batch [][]byte, eof bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	n := min(len(p.buf), batchLines)
+	n, size := 0, 0
+	for n < len(p.buf) && n < batchLines && (n == 0 || size+len(p.buf[n]) <= batchBytes) {
+		size += len(p.buf[n]) + 1
+		n++
+	}
 	batch = p.buf[:n:n]
 	p.buf = p.buf[n:]
 	return batch, p.eof && len(p.buf) == 0

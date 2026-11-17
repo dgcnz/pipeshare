@@ -75,14 +75,23 @@ class Panel {
   }
 
   add(rows) {
-    for (const r of rows) {
-      if (r._seq <= this.lastSeq(r._stream)) continue;
+    for (const row of rows) {
+      if (row._seq <= this.lastSeq(row._stream)) continue;
+      const r = { ...row }; // own copy: Vega transforms mutate tuples in place
       let rs = this.rows.get(r._stream);
       if (!rs) this.rows.set(r._stream, (rs = []));
       rs.push(r);
       this.pendingAdd.push(r);
       if (rs.length > this.window) this.pendingRemove.push(...rs.splice(0, rs.length - this.window));
     }
+  }
+
+  // dropStream forgets a deleted stream so a recreated one (seq from 1) shows up.
+  dropStream(stream) {
+    const rs = this.rows.get(stream);
+    if (!rs) return;
+    this.pendingRemove.push(...rs);
+    this.rows.delete(stream);
   }
 
   allRows() { return [...this.rows.values()].flat(); }
@@ -180,6 +189,7 @@ class MarkdownPanel extends Panel {
 }
 
 const VIDEO = /\.(mp4|webm)(\?|$)/i;
+const SAFE_URL = /^(https?:\/\/|\/(?!\/))/i; // http(s) or same-origin path; never javascript: etc.
 
 class ImagesPanel extends Panel {
   async init() {
@@ -199,6 +209,7 @@ class ImagesPanel extends Panel {
       .slice(0, this.window);
     const items = rows.map((r) => {
       const src = r[this.field];
+      if (!SAFE_URL.test(src)) return el("figure", {}, el("figcaption", { className: "error" }, `unsupported URL: ${src.slice(0, 80)}`));
       const media = VIDEO.test(src)
         ? el("video", { src, controls: true, muted: true, loop: true, preload: "metadata" })
         : el("a", { href: src, target: "_blank", rel: "noopener" }, el("img", { src, loading: "lazy", alt: "" }));
@@ -235,8 +246,6 @@ async function render(spec) {
   const main = $("#main");
   const panels = spec.panels.map((ps) => new (PANELS[ps.type])(ps, main));
   await Promise.all(panels.map((p) => p.init()));
-  await snapshot(panels);
-  panels.forEach((p) => p.flush());
 
   let dirty = false;
   setInterval(() => {
@@ -250,26 +259,40 @@ async function render(spec) {
     setStatus("static", "");
     return;
   }
-  const es = new EventSource(url("/api/live", { streams: all }));
-  let lost = false;
-  es.onopen = async () => {
-    setStatus("live", "live");
-    if (lost) { // re-snapshot after a reconnect instead of replaying missed rows
-      lost = false;
-      await snapshot(panels);
-      dirty = true;
-    }
-  };
-  es.onerror = () => { lost = true; setStatus("reconnecting…", "down"); };
-  es.addEventListener("rows", (ev) => {
-    const { stream, rows } = JSON.parse(ev.data);
+
+  // Subscribe first, then snapshot on every (re)connect while buffering live
+  // events, so no row can fall between the snapshot and the subscription.
+  const apply = ({ event, data }) => {
     for (const p of panels) {
-      if (!p.matches(stream)) continue;
+      if (!p.matches(data.stream)) continue;
+      if (event === "reset") { p.dropStream(data.stream); continue; }
       if (p.empty) { p.empty.remove(); p.empty = null; }
-      p.add(rows);
+      p.add(data.rows);
     }
     dirty = true;
-  });
+  };
+  let buffer = null; // non-null while a snapshot is in flight
+  const onEvent = (event) => (ev) => {
+    const msg = { event, data: JSON.parse(ev.data) };
+    if (buffer) buffer.push(msg); else apply(msg);
+  };
+  const es = new EventSource(url("/api/live", { streams: all }));
+  es.addEventListener("rows", onEvent("rows"));
+  es.addEventListener("reset", onEvent("reset"));
+  es.onopen = async () => {
+    buffer = [];
+    try {
+      await snapshot(panels);
+      setStatus("live", "live");
+    } catch (e) {
+      setStatus(`error: ${e.message}`, "down");
+    }
+    const pending = buffer;
+    buffer = null;
+    pending.forEach(apply); // add() skips rows the snapshot already has
+    dirty = true;
+  };
+  es.onerror = () => setStatus("reconnecting…", "down");
 }
 
 // Automatic view for /s/<stream>: numeric fields as charts, plus logs and table.

@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"time"
 )
 
 // Exit codes.
@@ -23,14 +22,6 @@ type client struct {
 	base  string
 	token string
 	http  *http.Client
-}
-
-func newClient() *client {
-	base := strings.TrimRight(os.Getenv("PIPESHARE_URL"), "/")
-	if base == "" {
-		base = "http://127.0.0.1:8080"
-	}
-	return &client{base: base, token: os.Getenv("PIPESHARE_TOKEN"), http: &http.Client{Timeout: 30 * time.Second}}
 }
 
 // apiErr is a non-2xx response from the server.
@@ -62,7 +53,7 @@ type netErr struct {
 }
 
 func (e *netErr) Error() string {
-	return fmt.Sprintf("cannot reach pipeshare server at %s (%v)\nhint: start one with `pipeshare serve` or set PIPESHARE_URL", e.base, e.err)
+	return fmt.Sprintf("cannot reach pipeshare server at %s (%v)\nhint: is `pipeshare serve` running?", e.base, e.err)
 }
 
 func (c *client) do(method, path string, body []byte, header map[string]string, out any) error {

@@ -12,6 +12,7 @@ import (
 
 	"pipeshare/internal/docs"
 	"pipeshare/internal/spec"
+	"pipeshare/internal/store"
 )
 
 // args holds positional arguments and flags, which may appear in any order.
@@ -96,12 +97,12 @@ func usageErr(err error, cmd string) int {
 }
 
 var cmdHelp = map[string]string{
-	"push":   "cmd | pipeshare push <stream> [--tee] [--buffer N]\n  Append stdin (one JSON object per line) to a stream, creating it if needed.\n  --tee copies stdin to stdout. --buffer is the max lines held while the server\n  is unreachable (default 10000; oldest dropped). Summary goes to stderr.\n  Example: python train.py | pipeshare push exp-42 --tee",
+	"push":   "cmd | pipeshare push <stream> [--tee] [--buffer N]\n  Append stdin (one JSON object per line) to a stream, creating it if needed.\n  --tee copies stdin to stdout. --buffer is the max lines held while the server\n  is unreachable (default 10000; oldest dropped). Lines > 1 MiB and fields\n  starting with _ are rejected. Summary goes to stderr (--json: stdout).\n  Example: python train.py | pipeshare push exp-42 --tee",
 	"apply":  "pipeshare apply <name> -f spec.json [--dry-run]\n  Create or replace a dashboard (-f - reads stdin). Same name = same URL.\n  Errors reject the spec; warnings (e.g. fields not in the data yet) don't.\n  See `pipeshare docs` for spec examples, `pipeshare schema` for the schema.",
 	"get":    "pipeshare get <stream|dashboard> [-n N]\n  Stream: row count, fields and the last N rows as JSONL (default 5).\n  Dashboard: its URL and spec.",
 	"ls":     "pipeshare ls\n  List streams (rows, fields) and dashboards.",
 	"rm":     "pipeshare rm <name> [--stream|--dashboard]\n  Delete a stream or dashboard. Use --stream/--dashboard if both exist.",
-	"serve":  "pipeshare serve [--addr 127.0.0.1:8080] [--data ./pipeshare-data] [--retain N]\n  Run the server. --retain caps rows kept per stream (default 1000000).\n  Non-localhost addresses enable auth: a write token and read key are printed.",
+	"serve":  "pipeshare serve [--addr 127.0.0.1:8080] [--data DIR] [--retain N]\n  Run the server (data default: ~/.local/share/pipeshare). --retain caps rows\n  kept per stream (default 1000000; oldest dropped). Writes ~/.config/pipeshare/\n  server.json so the CLI finds the server and token; elsewhere set PIPESHARE_URL\n  and PIPESHARE_TOKEN. Use --addr 0.0.0.0:8080 to accept other machines.",
 	"upload": "pipeshare upload <file>...\n  Upload images, videos or CSV/JSON files. Prints one URL path per file\n  (e.g. /a/3f2c....png) to put in a row field or a Vega-Lite data url.\n  Example:\n    img=$(pipeshare upload s.png)\n    jq -nc --arg img \"$img\" '{step: 500, image: $img}' | pipeshare push samples",
 	"docs":   "pipeshare docs\n  Print the full manual (also served at /llms.txt).",
 	"schema": "pipeshare schema\n  Print the JSON Schema of dashboard specs.",
@@ -145,10 +146,18 @@ func Run(argv []string) int {
 		if err != nil {
 			return usageErr(err, cmd)
 		}
-		return runServe(a.str("127.0.0.1:8080", "addr"), a.str("./pipeshare-data", "data"), int64(retain))
+		return runServe(a.str("127.0.0.1:8080", "addr"), a.str(defaultDataDir(), "data"), int64(retain))
 	}
 
-	c := newClient()
+	if cmd != "upload" && cmd != "ls" && len(a.pos) == 1 && !store.ValidName(a.pos[0]) {
+		fmt.Fprintf(os.Stderr, "error: invalid name %q\nhint: use 1-128 characters from A-Z a-z 0-9 . _ -\n", a.pos[0])
+		return exitUsage
+	}
+	c, err := newClient()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return exitUsage
+	}
 	switch cmd {
 	case "push":
 		if err := a.check("tee", "buffer"); err != nil {
@@ -160,6 +169,9 @@ func Run(argv []string) int {
 		buf, err := a.int(10000, "buffer")
 		if err != nil {
 			return usageErr(err, cmd)
+		}
+		if asJSON && a.has("tee") {
+			return usageErr(fmt.Errorf("--json and --tee both write to stdout; use one"), cmd)
 		}
 		return runPush(c, a.pos[0], a.has("tee"), buf, asJSON)
 	case "apply":
@@ -282,9 +294,10 @@ func runGet(c *client, name string, n int, asJSON bool) int {
 			return exitOK
 		}
 		fmt.Printf("stream %s: %d rows, last %s %s\n", name, s.Stream.Rows, s.Stream.LastTS, s.URL)
-		fmt.Printf("fields: %s (+ _stream, _seq, _ts)\n", strings.Join(s.Stream.Fields, ", "))
+		fmt.Printf("fields: %s (server adds _seq, _ts, _stream)\n", strings.Join(s.Stream.Fields, ", "))
 		for _, r := range s.Rows {
-			fmt.Println(string(r))
+			// _stream is the same on every row here; drop it to save tokens.
+			fmt.Println(strings.Replace(string(r), fmt.Sprintf(`"_stream":%q,`, name), "", 1))
 		}
 		return exitOK
 	}
@@ -319,16 +332,24 @@ func runLs(c *client, asJSON bool) int {
 		Rows   int64    `json:"rows"`
 		LastTS string   `json:"last_ts"`
 		Fields []string `json:"fields"`
+		URL    string   `json:"url"`
 	}
 	var dashes []struct {
 		Name      string `json:"name"`
 		UpdatedAt string `json:"updated_at"`
+		URL       string `json:"url"`
 	}
 	if err := c.do("GET", "/api/streams", nil, nil, &streams); err != nil {
 		return report(err)
 	}
 	if err := c.do("GET", "/api/dashboards", nil, nil, &dashes); err != nil {
 		return report(err)
+	}
+	for i := range streams {
+		streams[i].URL = c.url(streams[i].URL)
+	}
+	for i := range dashes {
+		dashes[i].URL = c.url(dashes[i].URL)
 	}
 	if asJSON {
 		printJSON(map[string]any{"streams": streams, "dashboards": dashes})
@@ -340,11 +361,11 @@ func runLs(c *client, asJSON bool) int {
 		if len(fields) > 60 {
 			fields = fields[:57] + "..."
 		}
-		fmt.Printf("  %s  %d rows  [%s]\n", s.Name, s.Rows, fields)
+		fmt.Printf("  %s  %d rows  [%s]  %s\n", s.Name, s.Rows, fields, s.URL)
 	}
 	fmt.Printf("dashboards (%d):\n", len(dashes))
 	for _, d := range dashes {
-		fmt.Printf("  %s\n", d.Name)
+		fmt.Printf("  %s  %s\n", d.Name, d.URL)
 	}
 	return exitOK
 }

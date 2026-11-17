@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 
 	"pipeshare/internal/server"
 	"pipeshare/internal/store"
@@ -17,18 +18,6 @@ import (
 type authFile struct {
 	WriteToken string `json:"write_token"`
 	ReadKey    string `json:"read_key"`
-}
-
-func isLoopback(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
-	}
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 // loadAuth returns persisted credentials, creating them on first use.
@@ -49,7 +38,11 @@ func loadAuth(dir string) (*authFile, error) {
 }
 
 func runServe(addr, dataDir string, retain int64) int {
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+	dataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return report(err)
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return report(err)
 	}
 	st, err := store.Open(filepath.Join(dataDir, "pipeshare.db"))
@@ -59,15 +52,13 @@ func runServe(addr, dataDir string, retain int64) int {
 	defer st.Close()
 	st.Retain = retain
 
-	var writeToken, readKey string
-	if !isLoopback(addr) {
-		a, err := loadAuth(dataDir)
-		if err != nil {
-			return report(err)
-		}
-		writeToken, readKey = a.WriteToken, a.ReadKey
+	// Auth is always on: even localhost is shared on cluster login nodes, and
+	// any website could otherwise write to a local server.
+	a, err := loadAuth(dataDir)
+	if err != nil {
+		return report(err)
 	}
-	srv := server.New(st, writeToken, readKey, filepath.Join(dataDir, "assets"))
+	srv := server.New(st, a.WriteToken, a.ReadKey, filepath.Join(dataDir, "assets"))
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -79,15 +70,18 @@ func runServe(addr, dataDir string, retain int64) int {
 			base = "http://" + net.JoinHostPort(h, port)
 		}
 	}
-	fmt.Printf("pipeshare serving on %s (data: %s)\n", base, dataDir)
-	if writeToken != "" {
-		fmt.Printf("auth enabled (non-localhost address). On clients:\n")
-		fmt.Printf("  export PIPESHARE_URL=%s PIPESHARE_TOKEN=%s\n", base, writeToken)
-		fmt.Printf("read-only browser link: %s/?k=%s\n", base, readKey)
-	} else {
-		fmt.Printf("open %s/  (localhost only, no auth)\n", base)
+	cfg, err := writeConfig(serverConfig{URL: base, Token: a.WriteToken, ReadKey: a.ReadKey})
+	if err != nil {
+		ln.Close()
+		return report(fmt.Errorf("cannot write client config: %v", err))
 	}
-	hs := &http.Server{Handler: srv.Handler()} // no WriteTimeout: SSE connections are long-lived
+	fmt.Printf("pipeshare serving on %s\n", base)
+	fmt.Printf("  data:   %s\n", dataDir)
+	fmt.Printf("  config: %s (CLI on machines sharing this home dir needs no setup)\n", cfg)
+	fmt.Printf("  open:   %s/?k=%s\n", base, a.ReadKey)
+	fmt.Printf("  other machines: export PIPESHARE_URL=%s PIPESHARE_TOKEN=%s\n", base, a.WriteToken)
+	// No WriteTimeout: SSE connections are long-lived (they set per-write deadlines).
+	hs := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	if err := hs.Serve(ln); err != nil {
 		log.Println(err)
 		return exitUsage

@@ -86,8 +86,8 @@ func noCache(h http.Handler) http.Handler {
 // ---- auth ----
 
 func (s *Server) authed(r *http.Request, allowReadKey bool) bool {
-	if s.WriteToken == "" {
-		return true
+	if s.WriteToken == "" { // misconfigured: fail closed
+		return false
 	}
 	if t, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && eq(t, s.WriteToken) {
 		return true
@@ -155,15 +155,29 @@ func intParam(r *http.Request, key string, def, maxV int) int {
 	return min(v, maxV)
 }
 
-func patterns(r *http.Request) []string {
+// patterns parses ?streams=a,exp-* and writes an error response if invalid.
+// Only * and ? are supported, so server and browser glob matching agree.
+func patterns(w http.ResponseWriter, r *http.Request) ([]string, bool) {
 	var out []string
 	for _, p := range strings.Split(r.URL.Query().Get("streams"), ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
+		if p = strings.TrimSpace(p); p == "" {
+			continue
 		}
+		if strings.ContainsAny(p, `[]\`) {
+			fail(w, 400, fmt.Sprintf("invalid stream pattern %q", p), "patterns support only * and ?")
+			return nil, false
+		}
+		out = append(out, p)
 	}
-	return out
+	if len(out) == 0 {
+		fail(w, 400, "streams parameter required", "e.g. ?streams=exp-*,baseline")
+		return nil, false
+	}
+	return out, true
 }
+
+// maxRowsPerRequest bounds memory for one /api/rows call.
+const maxRowsPerRequest = 200_000
 
 // urlPath returns a page path, with the read key when auth is enabled.
 func (s *Server) urlPath(p string) string {
@@ -190,14 +204,12 @@ func (s *Server) pushStream(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error(), "send one JSON object per line; nothing from this request was stored")
 		return
 	}
-	res, err := s.Store.Append(name, objs, keys, r.Header.Get("Pipeshare-Batch"))
+	res, err := s.Store.Append(name, objs, keys, r.Header.Get("Pipeshare-Batch"),
+		func(rows []store.Row) { s.hub.publish(name, "rows", map[string]any{"stream": name, "rows": rows}) })
 	if err != nil {
 		log.Printf("append %s: %v", name, err)
 		fail(w, 500, "storage error", "")
 		return
-	}
-	if len(res.Rows) > 0 {
-		s.hub.publish(name, res.Rows)
 	}
 	writeJSON(w, 200, map[string]any{
 		"accepted": res.Accepted, "last_seq": res.LastSeq, "duplicate": res.Duplicate,
@@ -211,10 +223,12 @@ func (s *Server) listStreams(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error(), "")
 		return
 	}
-	if ss == nil {
-		ss = []store.StreamInfo{}
+	out := make([]map[string]any, len(ss))
+	for i, si := range ss {
+		out[i] = map[string]any{"name": si.Name, "rows": si.Rows, "last_seq": si.LastSeq, "last_ts": si.LastTS,
+			"fields": si.Fields, "url": s.urlPath("/s/" + si.Name)}
 	}
-	writeJSON(w, 200, ss)
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) getStream(w http.ResponseWriter, r *http.Request) {
@@ -238,7 +252,8 @@ func (s *Server) getStream(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) deleteStream(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if err := s.Store.DeleteStream(name); errors.Is(err, store.ErrNotFound) {
+	reset := func() { s.hub.publish(name, "reset", map[string]any{"stream": name}) }
+	if err := s.Store.DeleteStream(name, reset); errors.Is(err, store.ErrNotFound) {
 		fail(w, 404, fmt.Sprintf("stream %q not found", name), "")
 		return
 	} else if err != nil {
@@ -250,9 +265,8 @@ func (s *Server) deleteStream(w http.ResponseWriter, r *http.Request) {
 
 // rows returns the most recent `limit` rows of every stream matching ?streams=.
 func (s *Server) rows(w http.ResponseWriter, r *http.Request) {
-	pats := patterns(r)
-	if len(pats) == 0 {
-		fail(w, 400, "streams parameter required", "e.g. /api/rows?streams=exp-*,baseline")
+	pats, ok := patterns(w, r)
+	if !ok {
 		return
 	}
 	names, err := s.Store.Match(pats)
@@ -261,6 +275,11 @@ func (s *Server) rows(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := intParam(r, "limit", spec.DefaultWindow, spec.MaxWindow)
+	if len(names)*limit > maxRowsPerRequest {
+		fail(w, 400, fmt.Sprintf("too many rows: %d streams x %d rows exceeds %d", len(names), limit, maxRowsPerRequest),
+			"match fewer streams or lower the panel's window")
+		return
+	}
 	out := []store.Row{}
 	for _, n := range names {
 		rows, err := s.Store.Recent(n, limit, 0)
@@ -327,7 +346,11 @@ func (s *Server) listDashboards(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error(), "")
 		return
 	}
-	writeJSON(w, 200, nonNil(ds))
+	out := make([]map[string]any, len(ds))
+	for i, d := range ds {
+		out[i] = map[string]any{"name": d.Name, "updated_at": d.UpdatedAt, "url": s.urlPath("/d/" + d.Name)}
+	}
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request) {
@@ -357,9 +380,14 @@ func (s *Server) deleteDashboard(w http.ResponseWriter, r *http.Request) {
 
 // ---- live updates (SSE) ----
 
+type sseMsg struct {
+	event string
+	data  []byte
+}
+
 type sub struct {
 	patterns []string
-	ch       chan []byte
+	ch       chan sseMsg
 }
 
 type hub struct {
@@ -369,8 +397,10 @@ type hub struct {
 
 func newHub() *hub { return &hub{subs: map[*sub]struct{}{}} }
 
-func (h *hub) publish(stream string, rows []store.Row) {
-	msg, _ := json.Marshal(map[string]any{"stream": stream, "rows": rows})
+// publish sends an event about stream to every matching subscriber.
+func (h *hub) publish(stream, event string, payload any) {
+	data, _ := json.Marshal(payload)
+	msg := sseMsg{event, data}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for sb := range h.subs {
@@ -387,9 +417,8 @@ func (h *hub) publish(stream string, rows []store.Row) {
 }
 
 func (s *Server) live(w http.ResponseWriter, r *http.Request) {
-	pats := patterns(r)
-	if len(pats) == 0 {
-		fail(w, 400, "streams parameter required", "e.g. /api/live?streams=exp-*")
+	pats, ok := patterns(w, r)
+	if !ok {
 		return
 	}
 	rc := http.NewResponseController(w)
@@ -398,7 +427,7 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(200)
 
-	sb := &sub{patterns: pats, ch: make(chan []byte, 256)}
+	sb := &sub{patterns: pats, ch: make(chan sseMsg, 256)}
 	s.hub.mu.Lock()
 	s.hub.subs[sb] = struct{}{}
 	s.hub.mu.Unlock()
@@ -411,8 +440,15 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 		s.hub.mu.Unlock()
 	}()
 
-	io.WriteString(w, ": connected\n\n")
-	rc.Flush()
+	// Each write gets a deadline so a stalled client can't hold the goroutine.
+	send := func(s string) bool {
+		rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		_, err := io.WriteString(w, s)
+		return err == nil && rc.Flush() == nil
+	}
+	if !send(": connected\n\n") {
+		return
+	}
 	tick := time.NewTicker(15 * time.Second)
 	defer tick.Stop()
 	for {
@@ -420,16 +456,11 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case msg, ok := <-sb.ch:
-			if !ok {
-				return
-			}
-			fmt.Fprintf(w, "event: rows\ndata: %s\n\n", msg)
-			if rc.Flush() != nil {
+			if !ok || !send(fmt.Sprintf("event: %s\ndata: %s\n\n", msg.event, msg.data)) {
 				return
 			}
 		case <-tick.C:
-			io.WriteString(w, ": ping\n\n")
-			if rc.Flush() != nil {
+			if !send(": ping\n\n") {
 				return
 			}
 		}

@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -22,7 +23,7 @@ func push(t *testing.T, s *Store, stream, body, key string) *AppendResult {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := s.Append(stream, objs, keys, key)
+	res, err := s.Append(stream, objs, keys, key, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,5 +96,28 @@ func TestMatch(t *testing.T) {
 	got, _ := s.Match([]string{"exp-*"})
 	if len(got) != 2 {
 		t.Fatalf("got %v", got)
+	}
+}
+
+func TestReservedAndLongLines(t *testing.T) {
+	if _, _, err := ParseLine([]byte(`{"_seq":1,"v":2}`)); err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("want reserved-field error, got %v", err)
+	}
+	long := `{"v":"` + strings.Repeat("x", MaxLine) + `"}`
+	if _, _, err := ParseLine([]byte(long)); err == nil || !strings.Contains(err.Error(), "longer than") {
+		t.Fatalf("want long-line error, got %v", err)
+	}
+}
+
+func TestFixedWidthTimestamps(t *testing.T) {
+	s := open(t)
+	for i := 0; i < 20; i++ {
+		push(t, s, "a", `{"x":1}`, "")
+	}
+	rows, _ := s.Recent("a", 100, 0)
+	for _, r := range rows {
+		if len(r.TS) != len(tsFormat) {
+			t.Fatalf("variable-width ts %q", r.TS)
+		}
 	}
 }
