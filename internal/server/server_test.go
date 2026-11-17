@@ -86,8 +86,8 @@ func TestAssets(t *testing.T) {
 	if resp.StatusCode != 200 || !strings.HasPrefix(url, "/a/") || !strings.HasSuffix(url, ".svg") {
 		t.Fatalf("upload: %d %q", resp.StatusCode, url)
 	}
-	if _, url2 := upload("y.svg", "wtok", "<svg/>"); url2 != url {
-		t.Errorf("same content should give same url: %q vs %q", url, url2)
+	if _, url2 := upload("y.svg", "wtok", "<svg/>"); url2 == url {
+		t.Errorf("asset ids must be random, not content hashes: %q", url)
 	}
 	get, err := http.Get(ts.URL + url) // no read key needed: content-hash URL
 	if err != nil {

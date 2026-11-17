@@ -19,6 +19,7 @@ import (
 const (
 	batchLines    = 1000
 	batchBytes    = 4 << 20 // well under the server's 32 MiB request limit
+	maxBufBytes   = 64 << 20
 	flushEvery    = 500 * time.Millisecond
 	drainTimeout  = 10 * time.Second
 	maxLineWarns  = 5
@@ -35,6 +36,7 @@ type pusher struct {
 
 	mu      sync.Mutex
 	buf     [][]byte
+	bufSize int // bytes in buf
 	eof     bool
 	eofAt   time.Time
 	wake    chan struct{}
@@ -171,13 +173,14 @@ func (p *pusher) add(line []byte) {
 		return
 	}
 	p.buf = append(p.buf, obj)
-	if len(p.buf) > p.cap {
-		n := len(p.buf) - p.cap
-		p.buf = p.buf[n:]
+	p.bufSize += len(obj)
+	for len(p.buf) > p.cap || p.bufSize > maxBufBytes {
 		if p.dropped == 0 {
 			fmt.Fprintln(os.Stderr, "pipeshare: buffer full (server slow or unreachable); dropping oldest lines")
 		}
-		p.dropped += n
+		p.bufSize -= len(p.buf[0])
+		p.buf = p.buf[1:]
+		p.dropped++
 	}
 	if len(p.buf) >= batchLines {
 		p.signal()
@@ -201,6 +204,9 @@ func (p *pusher) take() (batch [][]byte, eof bool) {
 	}
 	batch = p.buf[:n:n]
 	p.buf = p.buf[n:]
+	for _, l := range batch {
+		p.bufSize -= len(l)
+	}
 	return batch, p.eof && len(p.buf) == 0
 }
 
@@ -212,11 +218,14 @@ func (p *pusher) send() pushSummary {
 	defer tick.Stop()
 	for {
 		batch, last := p.take()
+		if len(batch) > 0 && p.fatal == nil && p.pastDrain() {
+			p.setFatal(fmt.Errorf("gave up sending %d s after input ended", int(drainTimeout.Seconds())))
+		}
 		if len(batch) > 0 {
 			if p.fatal != nil {
 				sum.Unsent += len(batch) // keep draining stdin, discard
 			} else if err := p.post(batch, fmt.Sprintf("%s:%d", producer, n), &sum); err != nil {
-				p.fatal = err
+				p.setFatal(err)
 				sum.Unsent += len(batch)
 			} else {
 				n++
@@ -239,6 +248,13 @@ func (p *pusher) send() pushSummary {
 		sum.Error = p.fatal.Error()
 	}
 	return sum
+}
+
+// setFatal stops sending and reports the error right away: with an endless
+// producer (tail -F) the end-of-input summary would never be printed.
+func (p *pusher) setFatal(err error) {
+	p.fatal = err
+	fmt.Fprintf(os.Stderr, "pipeshare: error: %v\npipeshare: no longer sending; still reading stdin so the producer isn't blocked\n", err)
 }
 
 // pastDrain reports whether stdin ended more than drainTimeout ago.

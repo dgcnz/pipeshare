@@ -1,7 +1,7 @@
 package server
 
 import (
-	"crypto/sha256"
+	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -31,7 +31,9 @@ func allowedExts() string {
 	return strings.Join(sortStrings(exts), " ")
 }
 
-// uploadAsset stores the request body content-addressed and returns its URL path.
+// uploadAsset stores the request body under a random id and returns its URL path.
+// The id is random (not a content hash) because asset URLs work without the
+// read key: a hash of a small, predictable file could be guessed.
 // POST /api/assets?name=step_500.png
 func (s *Server) uploadAsset(w http.ResponseWriter, r *http.Request) {
 	if s.AssetDir == "" {
@@ -54,14 +56,15 @@ func (s *Server) uploadAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer os.Remove(tmp.Name())
-	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, h), http.MaxBytesReader(w, r.Body, maxAsset))
+	n, err := io.Copy(tmp, http.MaxBytesReader(w, r.Body, maxAsset))
 	tmp.Close()
 	if err != nil {
 		fail(w, 413, "upload failed or too large", "files are limited to 100 MiB")
 		return
 	}
-	file := hex.EncodeToString(h.Sum(nil))[:32] + ext
+	id := make([]byte, 16)
+	rand.Read(id)
+	file := hex.EncodeToString(id) + ext
 	if err := os.Rename(tmp.Name(), filepath.Join(s.AssetDir, file)); err != nil {
 		fail(w, 500, err.Error(), "")
 		return
@@ -69,8 +72,8 @@ func (s *Server) uploadAsset(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"url": "/a/" + file, "bytes": n})
 }
 
-// serveAsset serves an uploaded file. Asset URLs are unguessable content
-// hashes, so they work without the read key (like a share link) and can be
+// serveAsset serves an uploaded file. Asset URLs contain a random 128-bit id,
+// so they work without the read key (like a share link) and can be
 // used directly in <img> tags and Vega-Lite image marks.
 func (s *Server) serveAsset(w http.ResponseWriter, r *http.Request) {
 	file := r.PathValue("file")

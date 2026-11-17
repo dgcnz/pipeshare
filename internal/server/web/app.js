@@ -226,9 +226,18 @@ const PANELS = { chart: ChartPanel, logs: LogsPanel, table: TablePanel, images: 
 
 // ---------- dashboard ----------
 
-async function snapshot(panels) {
-  await Promise.all(panels.filter((p) => p.streams.length).map(async (p) => {
-    const j = await api("/api/rows", { streams: p.streams.join(","), limit: p.window });
+// fetchSnapshot loads every panel's rows; applySnapshot installs them. They are
+// separate so a superseded (stale) fetch can be discarded without touching state.
+function fetchSnapshot(panels) {
+  return Promise.all(panels.map((p) => (p.streams.length
+    ? api("/api/rows", { streams: p.streams.join(","), limit: p.window })
+    : null)));
+}
+
+function applySnapshot(panels, results) {
+  panels.forEach((p, i) => {
+    const j = results[i];
+    if (!j) return;
     p.reset(j.rows);
     if (!j.streams.length && !p.empty) {
       p.empty = el("div", { className: "empty" }, "No matching streams yet; waiting for data…");
@@ -237,7 +246,7 @@ async function snapshot(panels) {
       p.empty.remove();
       p.empty = null;
     }
-  }));
+  });
 }
 
 async function render(spec) {
@@ -272,6 +281,7 @@ async function render(spec) {
     dirty = true;
   };
   let buffer = null; // non-null while a snapshot is in flight
+  let generation = 0; // bumps on every (re)connect; older snapshots are discarded
   const onEvent = (event) => (ev) => {
     const msg = { event, data: JSON.parse(ev.data) };
     if (buffer) buffer.push(msg); else apply(msg);
@@ -280,16 +290,23 @@ async function render(spec) {
   es.addEventListener("rows", onEvent("rows"));
   es.addEventListener("reset", onEvent("reset"));
   es.onopen = async () => {
-    buffer = [];
+    const mine = ++generation;
+    const pending = (buffer = []);
+    let results;
     try {
-      await snapshot(panels);
-      setStatus("live", "live");
+      results = await fetchSnapshot(panels);
     } catch (e) {
-      setStatus(`error: ${e.message}`, "down");
+      if (mine === generation) {
+        buffer = null; // keep applying live rows even without history
+        setStatus(`error: ${e.message}`, "down");
+      }
+      return;
     }
-    const pending = buffer;
+    if (mine !== generation) return; // a newer connection owns the state now
+    applySnapshot(panels, results);
     buffer = null;
     pending.forEach(apply); // add() skips rows the snapshot already has
+    setStatus("live", "live");
     dirty = true;
   };
   es.onerror = () => setStatus("reconnecting…", "down");

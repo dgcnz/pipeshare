@@ -176,8 +176,15 @@ func patterns(w http.ResponseWriter, r *http.Request) ([]string, bool) {
 	return out, true
 }
 
-// maxRowsPerRequest bounds memory for one /api/rows call.
-const maxRowsPerRequest = 200_000
+// Bounds on one read request: rows (streams x window) and bytes.
+const (
+	maxRowsPerRequest  = 200_000
+	maxBytesPerRequest = 256 << 20
+)
+
+func tooLarge(w http.ResponseWriter) {
+	fail(w, 400, fmt.Sprintf("result larger than %d MiB", maxBytesPerRequest>>20), "lower the window/limit or match fewer streams")
+}
 
 // urlPath returns a page path, with the read key when auth is enabled.
 func (s *Server) urlPath(p string) string {
@@ -204,7 +211,17 @@ func (s *Server) pushStream(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error(), "send one JSON object per line; nothing from this request was stored")
 		return
 	}
-	res, err := s.Store.Append(name, objs, keys, r.Header.Get("Pipeshare-Batch"),
+	var batch *store.Batch
+	if h := r.Header.Get("Pipeshare-Batch"); h != "" {
+		prod, num, _ := strings.Cut(h, ":")
+		n, err := strconv.ParseInt(num, 10, 64)
+		if prod == "" || err != nil || n < 0 {
+			fail(w, 400, "invalid Pipeshare-Batch header", "format: <producer-id>:<batch number from 0>")
+			return
+		}
+		batch = &store.Batch{Producer: prod, N: n}
+	}
+	res, err := s.Store.Append(name, objs, keys, batch,
 		func(rows []store.Row) { s.hub.publish(name, "rows", map[string]any{"stream": name, "rows": rows}) })
 	if err != nil {
 		log.Printf("append %s: %v", name, err)
@@ -242,8 +259,11 @@ func (s *Server) getStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
-	rows, err := s.Store.Recent(name, intParam(r, "limit", 5, spec.MaxWindow), after)
-	if err != nil {
+	rows, err := s.Store.Recent(name, intParam(r, "limit", 5, spec.MaxWindow), after, maxBytesPerRequest)
+	if errors.Is(err, store.ErrTooLarge) {
+		tooLarge(w)
+		return
+	} else if err != nil {
 		fail(w, 500, err.Error(), "")
 		return
 	}
@@ -281,11 +301,18 @@ func (s *Server) rows(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := []store.Row{}
+	budget := maxBytesPerRequest
 	for _, n := range names {
-		rows, err := s.Store.Recent(n, limit, 0)
-		if err != nil {
+		rows, err := s.Store.Recent(n, limit, 0, budget)
+		if errors.Is(err, store.ErrTooLarge) {
+			tooLarge(w)
+			return
+		} else if err != nil {
 			fail(w, 500, err.Error(), "")
 			return
+		}
+		for _, r := range rows {
+			budget -= len(r.Data)
 		}
 		out = append(out, rows...)
 	}

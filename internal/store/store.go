@@ -30,6 +30,9 @@ const tsFormat = "2006-01-02T15:04:05.000000Z"
 
 var ErrNotFound = errors.New("not found")
 
+// ErrTooLarge means a read exceeded its byte budget.
+var ErrTooLarge = errors.New("result too large")
+
 // Row is one stored record, ready to be served.
 type Row struct {
 	Stream string
@@ -72,10 +75,9 @@ type Dashboard struct {
 }
 
 type Store struct {
-	db      *sql.DB
-	mu      sync.Mutex // serialises writes
-	Retain  int64      // max rows per stream; <= 0 means unlimited
-	batches int        // remembered batch keys per stream
+	db     *sql.DB
+	mu     sync.Mutex // serialises writes
+	Retain int64      // max rows per stream; <= 0 means unlimited
 }
 
 func Open(file string) (*Store, error) {
@@ -83,7 +85,7 @@ func Open(file string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, Retain: 1_000_000, batches: 256}
+	s := &Store{db: db, Retain: 1_000_000}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err
@@ -113,12 +115,13 @@ CREATE TABLE IF NOT EXISTS fields (
   field TEXT NOT NULL,
   PRIMARY KEY (stream, field)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS batches (
+DROP TABLE IF EXISTS batches;
+CREATE TABLE IF NOT EXISTS producers (
   stream TEXT NOT NULL REFERENCES streams(name) ON DELETE CASCADE,
-  key TEXT NOT NULL,
+  producer TEXT NOT NULL,
+  last_batch INTEGER NOT NULL,
   last_seq INTEGER NOT NULL,
-  created INTEGER NOT NULL,
-  PRIMARY KEY (stream, key)
+  PRIMARY KEY (stream, producer)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS dashboards (
   name TEXT PRIMARY KEY,
@@ -192,11 +195,20 @@ type AppendResult struct {
 	Rows      []Row `json:"-"`
 }
 
-// Append adds objects to a stream, creating it if needed. If batchKey is
-// non-empty and was already applied to this stream, nothing is inserted.
+// Batch identifies a client batch for idempotent retries. A producer (one
+// `pipeshare push` process) numbers its batches 0, 1, 2, ... and sends them in
+// order, so remembering the highest applied number per producer is enough.
+type Batch struct {
+	Producer string
+	N        int64
+}
+
+// Append adds objects to a stream, creating it if needed. If b is non-nil and
+// that batch (or a later one) from the producer was already applied, nothing
+// is inserted.
 // onCommit (optional) runs with the new rows after commit while the write lock
 // is still held, so live subscribers see batches in commit order.
-func (s *Store) Append(stream string, objs [][]byte, keys map[string]bool, batchKey string, onCommit func([]Row)) (*AppendResult, error) {
+func (s *Store) Append(stream string, objs [][]byte, keys map[string]bool, b *Batch, onCommit func([]Row)) (*AppendResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
@@ -212,12 +224,12 @@ func (s *Store) Append(stream string, objs [][]byte, keys map[string]bool, batch
 	if err := tx.QueryRow(`SELECT last_seq FROM streams WHERE name=?`, stream).Scan(&lastSeq); err != nil {
 		return nil, err
 	}
-	if batchKey != "" {
-		var seq int64
-		err := tx.QueryRow(`SELECT last_seq FROM batches WHERE stream=? AND key=?`, stream, batchKey).Scan(&seq)
-		if err == nil {
+	if b != nil {
+		var lastBatch, seq int64
+		err := tx.QueryRow(`SELECT last_batch, last_seq FROM producers WHERE stream=? AND producer=?`, stream, b.Producer).Scan(&lastBatch, &seq)
+		if err == nil && b.N <= lastBatch {
 			return &AppendResult{Accepted: 0, LastSeq: seq, Duplicate: true}, nil
-		} else if !errors.Is(err, sql.ErrNoRows) {
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
 	}
@@ -256,13 +268,10 @@ func (s *Store) Append(stream string, objs [][]byte, keys map[string]bool, batch
 			}
 		}
 	}
-	if batchKey != "" {
-		if _, err := tx.Exec(`INSERT INTO batches(stream, key, last_seq, created) VALUES (?,?,?,?)`,
-			stream, batchKey, lastSeq, time.Now().UnixNano()); err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(`DELETE FROM batches WHERE stream=? AND key NOT IN
-			(SELECT key FROM batches WHERE stream=? ORDER BY created DESC LIMIT ?)`, stream, stream, s.batches); err != nil {
+	if b != nil {
+		if _, err := tx.Exec(`INSERT INTO producers(stream, producer, last_batch, last_seq) VALUES (?,?,?,?)
+			ON CONFLICT(stream, producer) DO UPDATE SET last_batch=excluded.last_batch, last_seq=excluded.last_seq`,
+			stream, b.Producer, b.N, lastSeq); err != nil {
 			return nil, err
 		}
 	}
@@ -276,8 +285,9 @@ func (s *Store) Append(stream string, objs [][]byte, keys map[string]bool, batch
 }
 
 // Recent returns up to limit rows of a stream with seq > after, oldest first.
-// With after <= 0 it returns the most recent limit rows.
-func (s *Store) Recent(stream string, limit int, after int64) ([]Row, error) {
+// With after <= 0 it returns the most recent limit rows. It fails with
+// ErrTooLarge once the rows exceed maxBytes (if > 0), bounding memory.
+func (s *Store) Recent(stream string, limit int, after int64, maxBytes int) ([]Row, error) {
 	var q *sql.Rows
 	var err error
 	if after > 0 {
@@ -290,11 +300,15 @@ func (s *Store) Recent(stream string, limit int, after int64) ([]Row, error) {
 	}
 	defer q.Close()
 	var out []Row
+	size := 0
 	for q.Next() {
 		r := Row{Stream: stream}
 		var data string
 		if err := q.Scan(&r.Seq, &r.TS, &data); err != nil {
 			return nil, err
+		}
+		if size += len(data); maxBytes > 0 && size > maxBytes {
+			return nil, ErrTooLarge
 		}
 		r.Data = json.RawMessage(data)
 		out = append(out, r)

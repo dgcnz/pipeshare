@@ -88,10 +88,11 @@ streams that do not exist yet; it fills in when they appear.
   (`text`, no streams; rendered with marked and sanitized with DOMPurify). Each type accepts only
   its own keys; unknown keys get did-you-mean errors.
 
-**Files (assets)**: `pipeshare upload <file>` stores a file content-addressed in `<data>/assets/`
-and prints `/a/<sha256-prefix>.<ext>`. Rows reference that path; `images` panels, markdown and
+**Files (assets)**: `pipeshare upload <file>` stores a file under a random 128-bit id in
+`<data>/assets/` and prints `/a/<id>.<ext>`. Rows reference that path; `images` panels, markdown and
 Vega-Lite (`image` mark, `data.url`) can use it. Allowed: png jpg gif webp svg mp4 webm csv json
-txt, ≤ 100 MiB. Asset URLs are unguessable hashes, so they are served **without** the read key
+txt, ≤ 100 MiB. Asset URLs contain a random id (not a content hash: hashes of small, predictable files
+can be guessed — GPT-6 Astra review), so they are served **without** the read key
 (like share links), with `Content-Security-Policy: sandbox` and `nosniff` so an uploaded SVG can
 never run script in the pipeshare origin.
 
@@ -129,12 +130,16 @@ inside the store's write lock, so subscribers see each stream's batches in commi
 a stream sends a `reset` event so open pages accept the recreated stream (whose `_seq` restarts).
 `_ts` has a fixed width so it sorts correctly as a string.
 
-**Limits**: `/api/rows` rejects requests over 200k rows (streams × window); SSE writes have
-deadlines; the CLI batches at most 1000 lines / 4 MiB per request (server limit 32 MiB).
+**Limits**: reads reject results over 200k rows (streams × window) or 256 MiB; SSE writes have
+deadlines; the CLI batches at most 1000 lines / 4 MiB per request (server limit 32 MiB) and buffers
+at most 10k lines / 64 MiB while the server is unreachable. Snapshots after a reconnect carry a
+generation number; a superseded snapshot is discarded. A fatal push error (e.g. bad token) is
+printed immediately, and the CLI keeps draining stdin.
 
-**Idempotent ingest**: the CLI sends `Pipeshare-Batch: <producer-id>:<n>`. The server remembers
-recent batch keys per stream and acknowledges duplicates without re-inserting. Plain `curl` without
-the header just appends.
+**Idempotent ingest**: the CLI sends `Pipeshare-Batch: <producer-id>:<n>`, numbering its batches
+0, 1, 2, … and sending them in order. The server stores the highest applied batch per
+(stream, producer) and acknowledges any batch at or below it as a duplicate, so a retry stays safe
+no matter how many batches other producers send meanwhile. Requests without the header just append.
 
 ## 6. CLI
 
@@ -211,6 +216,9 @@ wall time. Compare against Trackio and a "write your own HTML" baseline.
 - [x] M3.5 richer dashboards: markdown panels, inline/static chart data, file uploads, images panel
 - [ ] M4 agent eval harness and first results
 
+- [x] Review fixes (GPT-6 Astra code review): per-producer idempotency high-water mark, random
+  asset ids, byte budgets (CLI buffer, reads), generation-guarded snapshots, immediate fatal push
+  errors, drain deadline.
 - [x] Review fixes (fresh-eyes code review): byte-capped batches, reserved `_` fields, ordered
   publish, subscribe-then-snapshot, per-panel row copies, stream reset events, fixed-width `_ts`,
   always-on auth, request/row limits, glob syntax limited to `*`/`?`, push integration tests.
@@ -219,6 +227,8 @@ Known gaps:
 - Auto stream view (`/s/<name>`) picks chart fields once at page load and charts every numeric
   field (including ids).
 - No total disk quota for uploads; no asset garbage collection.
+- With `--retain` smaller than a panel's `window`, the live view can hold more rows than a reload
+  shows (only with non-default retention; accepted).
 - No release/build tooling (cross-compiled binaries) yet.
 
 ## 12. Decision log

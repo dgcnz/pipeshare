@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -23,7 +24,14 @@ func push(t *testing.T, s *Store, stream, body, key string) *AppendResult {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := s.Append(stream, objs, keys, key, nil)
+	var b *Batch
+	if key != "" {
+		var n int64
+		prod, num, _ := strings.Cut(key, ":")
+		fmt.Sscan(num, &n)
+		b = &Batch{Producer: prod, N: n}
+	}
+	res, err := s.Append(stream, objs, keys, b, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +49,7 @@ func TestParseBodyRejectsWholeBody(t *testing.T) {
 func TestAppendRecentAndFields(t *testing.T) {
 	s := open(t)
 	push(t, s, "a", `{"x":1}`+"\n"+`{"x":2,"y":"b"}`, "")
-	rows, err := s.Recent("a", 10, 0)
+	rows, err := s.Recent("a", 10, 0, 0)
 	if err != nil || len(rows) != 2 || rows[1].Seq != 2 {
 		t.Fatalf("rows=%v err=%v", rows, err)
 	}
@@ -70,7 +78,14 @@ func TestIdempotentBatch(t *testing.T) {
 		t.Fatal("expected duplicate")
 	}
 	push(t, s, "a", `{"x":2}`, "p:1")
-	if info, _ := s.Stream("a"); info.Rows != 2 {
+	// another producer's many batches must not make p's old batch re-applicable
+	for i := 0; i < 300; i++ {
+		push(t, s, "a", `{"x":3}`, fmt.Sprintf("q:%d", i))
+	}
+	if r := push(t, s, "a", `{"x":1}`, "p:0"); !r.Duplicate {
+		t.Fatal("expected duplicate after other producer's batches")
+	}
+	if info, _ := s.Stream("a"); info.Rows != 302 {
 		t.Fatalf("rows=%d", info.Rows)
 	}
 }
@@ -81,7 +96,7 @@ func TestRetention(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		push(t, s, "a", `{"x":1}`, "")
 	}
-	rows, _ := s.Recent("a", 10, 0)
+	rows, _ := s.Recent("a", 10, 0, 0)
 	info, _ := s.Stream("a")
 	if len(rows) != 3 || rows[0].Seq != 3 || info.Rows != 3 {
 		t.Fatalf("rows=%d first=%d count=%d", len(rows), rows[0].Seq, info.Rows)
@@ -114,10 +129,18 @@ func TestFixedWidthTimestamps(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		push(t, s, "a", `{"x":1}`, "")
 	}
-	rows, _ := s.Recent("a", 100, 0)
+	rows, _ := s.Recent("a", 100, 0, 0)
 	for _, r := range rows {
 		if len(r.TS) != len(tsFormat) {
 			t.Fatalf("variable-width ts %q", r.TS)
 		}
+	}
+}
+
+func TestRecentByteBudget(t *testing.T) {
+	s := open(t)
+	push(t, s, "a", `{"x":"0123456789"}`+"\n"+`{"x":"0123456789"}`, "")
+	if _, err := s.Recent("a", 10, 0, 30); err != ErrTooLarge {
+		t.Fatalf("want ErrTooLarge, got %v", err)
 	}
 }
