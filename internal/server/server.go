@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,11 +32,13 @@ type Server struct {
 	// If WriteToken is empty, auth is disabled (localhost mode).
 	WriteToken string
 	ReadKey    string
-	hub        *hub
+	// AssetDir holds uploaded files; empty disables uploads.
+	AssetDir string
+	hub      *hub
 }
 
-func New(st *store.Store, writeToken, readKey string) *Server {
-	return &Server{Store: st, WriteToken: writeToken, ReadKey: readKey, hub: newHub()}
+func New(st *store.Store, writeToken, readKey, assetDir string) *Server {
+	return &Server{Store: st, WriteToken: writeToken, ReadKey: readKey, AssetDir: assetDir, hub: newHub()}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -50,6 +53,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/dashboards", s.read(s.listDashboards))
 	mux.HandleFunc("GET /api/dashboards/{name}", s.read(s.getDashboard))
 	mux.HandleFunc("DELETE /api/dashboards/{name}", s.write(s.deleteDashboard))
+	mux.HandleFunc("POST /api/assets", s.write(s.uploadAsset))
+	mux.HandleFunc("GET /a/{file}", s.serveAsset)
 	mux.HandleFunc("GET /llms.txt", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		io.WriteString(w, docs.Manual)
@@ -57,7 +62,7 @@ func (s *Server) Handler() http.Handler {
 
 	static, _ := fs.Sub(webFS, "web")
 	files := http.FileServerFS(static)
-	mux.Handle("GET /static/", http.StripPrefix("/static/", files))
+	mux.Handle("GET /static/", http.StripPrefix("/static/", noCache(files)))
 	page := s.read(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := webFS.ReadFile("web/index.html")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -67,6 +72,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /s/{name}", page)
 	mux.HandleFunc("GET /{$}", page)
 	return mux
+}
+
+// noCache makes browsers revalidate UI files, so an upgraded binary never
+// serves a new page with a stale cached app.js.
+func noCache(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		h.ServeHTTP(w, r)
+	})
 }
 
 // ---- auth ----
@@ -257,6 +271,11 @@ func (s *Server) rows(w http.ResponseWriter, r *http.Request) {
 		out = append(out, rows...)
 	}
 	writeJSON(w, 200, map[string]any{"streams": nonNil(names), "rows": out})
+}
+
+func sortStrings(xs []string) []string {
+	sort.Strings(xs)
+	return xs
 }
 
 func nonNil[T any](xs []T) []T {

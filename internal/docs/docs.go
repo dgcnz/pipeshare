@@ -10,6 +10,7 @@ Usage:
   pipeshare get <stream|dashboard> [-n N]   fields + last N rows, or a dashboard spec
   pipeshare ls                              list streams and dashboards
   pipeshare rm <stream|dashboard>           delete
+  pipeshare upload <file>...                upload images/videos/CSV, prints paths
   pipeshare serve [--addr A] [--data DIR]   run the server
   pipeshare docs                            full manual with spec examples
   pipeshare schema                          JSON Schema of dashboard specs
@@ -72,9 +73,35 @@ Several metrics side by side (standard Vega-Lite repeat):
                                   "y": {"field": {"repeat": "repeat"}, "type": "quantitative"},
                                   "color": {"field": "_stream"}}}}}
 
-Panel keys: type (chart|logs|table), streams (required), title, window (recent rows per
-stream; default chart 10000, logs 200, table 50), vega (chart only).
-Logs panels show the "line", "msg" or "message" field, else the whole row.
+Panel types and keys (title and window are optional everywhere):
+  chart     streams, vega        Vega-Lite; window = recent rows per stream (10000)
+  logs      streams              shows "line"/"msg"/"message", else the row (200)
+  table     streams              newest rows first (50)
+  images    streams, field       image/video grid from a URL field, default "image" (12)
+  markdown  text                 notes, conclusions, links (no streams)
+
+Static chart with inline data (no streams), e.g. final results or a baseline:
+
+  {"type": "chart", "vega": {"data": {"values": [{"model": "a", "acc": 0.91},
+                                                   {"model": "b", "acc": 0.87}]},
+                             "mark": "bar",
+                             "encoding": {"x": {"field": "model"},
+                                          "y": {"field": "acc", "type": "quantitative"}}}}
+
+With streams, layers may still carry their own inline data (e.g. a reference line).
+
+## Files: images, videos, CSV
+  pipeshare upload sample.png        # prints a path like /a/3f2c....png
+
+Put the path in a row field and show it with an images panel:
+
+  img=$(pipeshare upload samples/step_500.png)
+  jq -nc --arg img "$img" '{step: 500, image: $img}' | pipeshare push samples
+  {"type": "images", "streams": ["samples"]}
+
+Uploaded CSV/JSON can feed a chart: "data": {"url": "/a/....csv"}. Paths also work in
+markdown (![](/a/....png)) and Vega-Lite image marks. Allowed: png jpg gif webp svg
+mp4 webm csv json txt, up to 100 MiB.
 
   pipeshare apply losses -f losses.json --dry-run   # validate only
   pipeshare apply losses -f losses.json             # prints the URL

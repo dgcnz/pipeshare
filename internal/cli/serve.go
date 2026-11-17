@@ -67,7 +67,7 @@ func runServe(addr, dataDir string, retain int64) int {
 		}
 		writeToken, readKey = a.WriteToken, a.ReadKey
 	}
-	srv := server.New(st, writeToken, readKey)
+	srv := server.New(st, writeToken, readKey, filepath.Join(dataDir, "assets"))
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

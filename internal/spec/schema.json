@@ -12,23 +12,25 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["type", "streams"],
+        "required": ["type"],
         "properties": {
-          "type": {"enum": ["chart", "logs", "table"]},
+          "type": {"enum": ["chart", "logs", "table", "images", "markdown"]},
           "title": {"type": "string"},
           "streams": {
             "type": "array",
             "minItems": 1,
-            "items": {"type": "string", "description": "stream name or glob (* ?)"}
+            "items": {"type": "string", "description": "stream name or glob (* ?)"},
+            "description": "required for logs, table, images, and charts without inline data; not allowed for markdown"
           },
           "window": {
             "type": "integer", "minimum": 1, "maximum": 100000,
-            "description": "recent rows per stream; default chart 10000, logs 200, table 50"
+            "description": "recent rows per stream; default chart 10000, logs 200, table 50, images 12"
           },
+          "text": {"type": "string", "description": "markdown panels only"},
+          "field": {"type": "string", "description": "images panels only: row field holding an image/video URL (default \"image\")"},
           "vega": {
             "type": "object",
-            "description": "Vega-Lite spec without \"data\" (chart panels only). Rows from all matched streams are injected; each row has _stream, _seq, _ts plus the pushed fields.",
-            "not": {"required": ["data"]}
+            "description": "Vega-Lite spec (chart panels only). With streams: omit top-level \"data\"; rows from all matched streams are injected, each with _stream, _seq, _ts plus the pushed fields. Without streams: give inline \"data\": {\"values\": [...]} or {\"url\": \"/a/...csv\"}."
           }
         }
       }

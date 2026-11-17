@@ -10,12 +10,12 @@ func fields(m map[string][]string) func([]string) (map[string][]string, error) {
 }
 
 func TestParseErrors(t *testing.T) {
-	_, errs := Parse([]byte(`{"panels":[{"type":"chart","streams":["a"],"vega":{"data":{"values":[]},"mark":"line"}},{"type":"lgos","streams":[]}],"titel":"x"}`))
+	_, errs := Parse([]byte(`{"panels":[{"type":"chart","streams":["a"],"vega":{"data":{"values":[]},"mark":"line"}},{"type":"lgos"},{"type":"table","streams":[]}],"titel":"x"}`))
 	all := ""
 	for _, e := range errs {
 		all += e.String() + "\n"
 	}
-	for _, want := range []string{`titel: unknown key; did you mean "title"?`, `panels[0].vega.data`, `did you mean "logs"?`, `panels[1].streams`} {
+	for _, want := range []string{`titel: unknown key; did you mean "title"?`, `panels[0].vega.data`, `did you mean "logs"?`, `panels[2].streams`} {
 		if !strings.Contains(all, want) {
 			t.Errorf("missing %q in:\n%s", want, all)
 		}
@@ -51,5 +51,46 @@ func TestWarnNoStreams(t *testing.T) {
 	warns, _ := Warnings(d, fields(map[string][]string{}))
 	if len(warns) != 1 || !strings.Contains(warns[0], "matches no streams yet") {
 		t.Fatalf("warns=%v", warns)
+	}
+}
+
+func TestNewPanelTypes(t *testing.T) {
+	_, errs := Parse([]byte(`{"panels":[
+		{"type":"markdown","text":"# Notes"},
+		{"type":"chart","vega":{"data":{"values":[{"a":1}]},"mark":"bar","encoding":{"x":{"field":"a"}}}},
+		{"type":"images","streams":["samples"]}]}`))
+	if len(errs) != 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+	_, errs = Parse([]byte(`{"panels":[
+		{"type":"markdown","text":"","streams":["a"]},
+		{"type":"chart","vega":{"mark":"bar"}},
+		{"type":"chart","streams":["a"],"vega":{"data":{"values":[]}}},
+		{"type":"logs","streams":["a"],"field":"x"}]}`))
+	all := ""
+	for _, e := range errs {
+		all += e.String() + "\n"
+	}
+	for _, want := range []string{"panels[0].streams: unknown key", "panels[0].text: markdown text required",
+		`panels[1].streams: list of stream names`, `inline data: "vega"`, `panels[2].vega.data: use either`, "panels[3].field: unknown key"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("missing %q in:\n%s", want, all)
+		}
+	}
+}
+
+func TestInlineLayerAndImageWarnings(t *testing.T) {
+	d, _ := Parse([]byte(`{"panels":[
+		{"type":"chart","streams":["exp-*"],"vega":{"layer":[
+			{"mark":"line","encoding":{"y":{"field":"loss"}}},
+			{"data":{"values":[{"baseline":0.5}]},"mark":"rule","encoding":{"y":{"field":"baseline"}}}]}},
+		{"type":"images","streams":["exp-*"],"field":"img"}]}`))
+	warns, _ := Warnings(d, fields(map[string][]string{"exp-1": {"loss", "image"}}))
+	got := strings.Join(warns, "\n")
+	if strings.Contains(got, "baseline") {
+		t.Errorf("inline field should not warn:\n%s", got)
+	}
+	if !strings.Contains(got, `"img" not found in exp-1; did you mean "image"?`) {
+		t.Errorf("missing images field warning:\n%s", got)
 	}
 }

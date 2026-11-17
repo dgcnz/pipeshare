@@ -43,14 +43,17 @@ function setStatus(text, cls) {
 class Panel {
   constructor(spec, container) {
     this.spec = spec;
-    this.window = spec.window || { chart: 10000, logs: 200, table: 50 }[spec.type];
-    this.res = spec.streams.map(globRe);
+    this.window = spec.window || { chart: 10000, logs: 200, table: 50, images: 12 }[spec.type];
+    this.streams = spec.streams || [];
+    this.res = this.streams.map(globRe);
     this.rows = new Map(); // stream -> rows (oldest first)
     this.pendingAdd = [];
     this.pendingRemove = [];
     this.card = el("section", { className: "card" });
     const title = spec.title || "";
-    this.card.append(el("h2", {}, title, " ", el("span", { className: "sub" }, spec.streams.join(", "))));
+    if (title || this.streams.length) {
+      this.card.append(el("h2", {}, title, " ", el("span", { className: "sub" }, this.streams.join(", "))));
+    }
     this.body = el("div");
     this.card.append(this.body);
     container.append(this.card);
@@ -89,7 +92,8 @@ class Panel {
 
 class ChartPanel extends Panel {
   async init() {
-    const vl = { ...this.spec.vega, data: { name: "data" } };
+    const inline = this.spec.vega.data !== undefined; // static chart with its own data
+    const vl = inline ? { ...this.spec.vega } : { ...this.spec.vega, data: { name: "data" } };
     const single = vl.mark || vl.layer;
     if (single && vl.width === undefined) {
       vl.width = "container";
@@ -167,13 +171,53 @@ class TablePanel extends Panel {
   }
 }
 
-const PANELS = { chart: ChartPanel, logs: LogsPanel, table: TablePanel };
+class MarkdownPanel extends Panel {
+  async init() {
+    this.body.className = "markdown";
+    // Sanitize: dashboards may be viewed by people other than their author.
+    this.body.innerHTML = DOMPurify.sanitize(marked.parse(this.spec.text));
+  }
+}
+
+const VIDEO = /\.(mp4|webm)(\?|$)/i;
+
+class ImagesPanel extends Panel {
+  async init() {
+    this.field = this.spec.field || "image";
+    this.grid = el("div", { className: "media-grid" });
+    this.body.append(this.grid);
+  }
+
+  flush() {
+    if (!this.pendingAdd.length && !this.pendingRemove.length) return;
+    this.pendingAdd = [];
+    this.pendingRemove = [];
+    const multi = this.rows.size > 1;
+    const rows = this.allRows()
+      .filter((r) => typeof r[this.field] === "string")
+      .sort((a, b) => (a._ts > b._ts ? -1 : a._ts < b._ts ? 1 : b._seq - a._seq))
+      .slice(0, this.window);
+    const items = rows.map((r) => {
+      const src = r[this.field];
+      const media = VIDEO.test(src)
+        ? el("video", { src, controls: true, muted: true, loop: true, preload: "metadata" })
+        : el("a", { href: src, target: "_blank", rel: "noopener" }, el("img", { src, loading: "lazy", alt: "" }));
+      const caption = Object.entries(r)
+        .filter(([k, v]) => k !== this.field && !k.startsWith("_") && typeof v !== "object")
+        .map(([k, v]) => `${k}=${v}`).join(" ");
+      return el("figure", {}, media, el("figcaption", {}, (multi ? `[${r._stream}] ` : "") + caption));
+    });
+    this.grid.replaceChildren(...items);
+  }
+}
+
+const PANELS = { chart: ChartPanel, logs: LogsPanel, table: TablePanel, images: ImagesPanel, markdown: MarkdownPanel };
 
 // ---------- dashboard ----------
 
 async function snapshot(panels) {
-  await Promise.all(panels.map(async (p) => {
-    const j = await api("/api/rows", { streams: p.spec.streams.join(","), limit: p.window });
+  await Promise.all(panels.filter((p) => p.streams.length).map(async (p) => {
+    const j = await api("/api/rows", { streams: p.streams.join(","), limit: p.window });
     p.reset(j.rows);
     if (!j.streams.length && !p.empty) {
       p.empty = el("div", { className: "empty" }, "No matching streams yet; waiting for data…");
@@ -201,7 +245,11 @@ async function render(spec) {
     panels.forEach((p) => p.flush());
   }, 250);
 
-  const all = [...new Set(spec.panels.flatMap((p) => p.streams))].join(",");
+  const all = [...new Set(spec.panels.flatMap((p) => p.streams || []))].join(",");
+  if (!all) { // nothing streams into this dashboard
+    setStatus("static", "");
+    return;
+  }
   const es = new EventSource(url("/api/live", { streams: all }));
   let lost = false;
   es.onopen = async () => {
@@ -242,6 +290,9 @@ function streamSpec(name, info, rows) {
       },
     });
   }
+  const MEDIA = /\.(png|jpe?g|gif|webp|svg|mp4|webm)(\?|$)/i;
+  const media = info.fields.find((f) => rows.some((r) => typeof r[f] === "string" && MEDIA.test(r[f])));
+  if (media) panels.push({ type: "images", streams: [name], field: media });
   panels.push({ type: "logs", streams: [name] });
   panels.push({ type: "table", streams: [name] });
   return { title: name, panels };

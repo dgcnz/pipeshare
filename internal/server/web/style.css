@@ -31,4 +31,19 @@ ul.index { margin: 0; padding-left: 18px; }
 ul.index li { margin: 2px 0; }
 ul.index a { color: var(--accent); font-family: var(--mono); }
 ul.index .meta { color: var(--muted); font-size: 12px; margin-left: 8px; }
+.markdown { line-height: 1.6; }
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown h1, .markdown h2, .markdown h3 { color: var(--fg); margin: 0.8em 0 0.4em; }
+.markdown h1 { font-size: 20px; } .markdown h2 { font-size: 16px; } .markdown h3 { font-size: 14px; }
+.markdown code { font-family: var(--mono); font-size: 12px; background: var(--bg); padding: 1px 4px; border-radius: 4px; }
+.markdown pre { background: var(--bg); padding: 10px; border-radius: 6px; overflow: auto; }
+.markdown pre code { padding: 0; }
+.markdown a { color: var(--accent); }
+.markdown table { width: auto; }
+.markdown img { max-width: 100%; }
+.media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
+.media-grid figure { margin: 0; }
+.media-grid img, .media-grid video { width: 100%; display: block; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); }
+.media-grid figcaption { font: 11px var(--mono); color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; }
 @media (max-width: 600px) { header, main { padding-left: 16px; padding-right: 16px; } }

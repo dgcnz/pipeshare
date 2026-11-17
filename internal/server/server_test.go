@@ -1,6 +1,8 @@
 package server
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -16,7 +18,7 @@ func TestAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	ts := httptest.NewServer(New(st, "wtok", "rkey").Handler())
+	ts := httptest.NewServer(New(st, "wtok", "rkey", t.TempDir()).Handler())
 	defer ts.Close()
 
 	req := func(method, path, token string) int {
@@ -48,5 +50,55 @@ func TestAuth(t *testing.T) {
 		if got := req(c.method, c.path, c.token); got != c.want {
 			t.Errorf("%s %s token=%q: got %d want %d", c.method, c.path, c.token, got, c.want)
 		}
+	}
+}
+
+func TestAssets(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ts := httptest.NewServer(New(st, "wtok", "rkey", t.TempDir()).Handler())
+	defer ts.Close()
+
+	upload := func(name, token, body string) (*http.Response, string) {
+		r, _ := http.NewRequest("POST", ts.URL+"/api/assets?name="+name, strings.NewReader(body))
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out struct{ URL string }
+		json.NewDecoder(resp.Body).Decode(&out)
+		return resp, out.URL
+	}
+	if resp, _ := upload("x.png", "", "img"); resp.StatusCode != 401 {
+		t.Errorf("upload without token: %d", resp.StatusCode)
+	}
+	if resp, _ := upload("x.exe", "wtok", "bin"); resp.StatusCode != 400 {
+		t.Errorf("bad extension: %d", resp.StatusCode)
+	}
+	resp, url := upload("x.svg", "wtok", "<svg/>")
+	if resp.StatusCode != 200 || !strings.HasPrefix(url, "/a/") || !strings.HasSuffix(url, ".svg") {
+		t.Fatalf("upload: %d %q", resp.StatusCode, url)
+	}
+	if _, url2 := upload("y.svg", "wtok", "<svg/>"); url2 != url {
+		t.Errorf("same content should give same url: %q vs %q", url, url2)
+	}
+	get, err := http.Get(ts.URL + url) // no read key needed: content-hash URL
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(get.Body)
+	get.Body.Close()
+	if get.StatusCode != 200 || string(body) != "<svg/>" || !strings.Contains(get.Header.Get("Content-Security-Policy"), "sandbox") {
+		t.Errorf("get asset: %d %q csp=%q", get.StatusCode, body, get.Header.Get("Content-Security-Policy"))
+	}
+	if r, _ := http.Get(ts.URL + "/a/..%2Fetc.png"); r.StatusCode != 404 {
+		t.Errorf("traversal: %d", r.StatusCode)
 	}
 }

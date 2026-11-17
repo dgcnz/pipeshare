@@ -18,9 +18,11 @@ type Dashboard struct {
 type Panel struct {
 	Type    string          `json:"type"`
 	Title   string          `json:"title,omitempty"`
-	Streams []string        `json:"streams"`
+	Streams []string        `json:"streams,omitempty"`
 	Window  int             `json:"window,omitempty"`
 	Vega    json.RawMessage `json:"vega,omitempty"`
+	Text    string          `json:"text,omitempty"`
+	Field   string          `json:"field,omitempty"`
 }
 
 const (
@@ -28,11 +30,22 @@ const (
 	MaxWindow     = 100000
 )
 
-var panelTypes = []string{"chart", "logs", "table"}
+// panelKeys lists the keys each panel type accepts.
+var panelKeys = map[string][]string{
+	"chart":    {"type", "title", "streams", "window", "vega"},
+	"logs":     {"type", "title", "streams", "window"},
+	"table":    {"type", "title", "streams", "window"},
+	"images":   {"type", "title", "streams", "window", "field"},
+	"markdown": {"type", "title", "text"},
+}
+
+var panelTypes = []string{"chart", "logs", "table", "images", "markdown"}
+
+var defaultWindow = map[string]int{"chart": DefaultWindow, "logs": 200, "table": 50, "images": 12}
 
 var (
 	dashboardKeys = []string{"title", "panels"}
-	panelKeys     = []string{"type", "title", "streams", "window", "vega"}
+	allPanelKeys  = []string{"type", "title", "streams", "window", "vega", "text", "field"}
 )
 
 // ServerFields are added to every row by the server.
@@ -58,7 +71,7 @@ func Parse(raw []byte) (*Dashboard, []Error) {
 	if err := json.Unmarshal(raw, &top); err != nil {
 		return nil, []Error{{Msg: "spec is not a JSON object: " + err.Error()}}
 	}
-	errs = append(errs, unknownKeys("", top, dashboardKeys)...)
+	errs = append(errs, unknownKeys("", top, dashboardKeys, "")...)
 
 	var d Dashboard
 	if err := json.Unmarshal(raw, &d); err != nil {
@@ -73,15 +86,17 @@ func Parse(raw []byte) (*Dashboard, []Error) {
 	for i := range d.Panels {
 		p := &d.Panels[i]
 		at := fmt.Sprintf("panels[%d]", i)
-		if i < len(rawPanels) {
-			errs = append(errs, unknownKeys(at, rawPanels[i], panelKeys)...)
-		}
-		if !contains(panelTypes, p.Type) {
+		known, typeOK := panelKeys[p.Type]
+		if !typeOK {
 			errs = append(errs, Error{Path: at + ".type", Msg: fmt.Sprintf("unknown panel type %q%s (valid: %s)",
 				p.Type, didYouMean(p.Type, panelTypes), strings.Join(panelTypes, ", "))})
+			known = allPanelKeys
 		}
-		if len(p.Streams) == 0 {
-			errs = append(errs, Error{Path: at + ".streams", Msg: `list of stream names or globs required, e.g. ["exp-*"]`})
+		if i < len(rawPanels) {
+			errs = append(errs, unknownKeys(at, rawPanels[i], known, p.Type)...)
+		}
+		if !typeOK {
+			continue
 		}
 		for j, s := range p.Streams {
 			if _, err := path.Match(s, ""); err != nil || s == "" {
@@ -92,13 +107,9 @@ func Parse(raw []byte) (*Dashboard, []Error) {
 			errs = append(errs, Error{Path: at + ".window", Msg: fmt.Sprintf("must be between 1 and %d", MaxWindow)})
 		}
 		if p.Window == 0 {
-			p.Window = DefaultWindow
-			if p.Type == "logs" {
-				p.Window = 200
-			} else if p.Type == "table" {
-				p.Window = 50
-			}
+			p.Window = defaultWindow[p.Type]
 		}
+		needStreams := p.Type != "markdown"
 		switch p.Type {
 		case "chart":
 			var v map[string]json.RawMessage
@@ -106,13 +117,30 @@ func Parse(raw []byte) (*Dashboard, []Error) {
 				errs = append(errs, Error{Path: at + ".vega", Msg: "Vega-Lite spec required for chart panels"})
 			} else if err := json.Unmarshal(p.Vega, &v); err != nil {
 				errs = append(errs, Error{Path: at + ".vega", Msg: "must be a JSON object (a Vega-Lite spec)"})
-			} else if _, ok := v["data"]; ok {
-				errs = append(errs, Error{Path: at + ".vega.data", Msg: `remove "data": rows from "streams" are injected automatically`})
+			} else if data, ok := v["data"]; ok {
+				needStreams = false
+				var dm map[string]json.RawMessage
+				if len(p.Streams) > 0 {
+					errs = append(errs, Error{Path: at + ".vega.data", Msg: `use either "streams" (rows are injected) or inline "data", not both; per-layer data is fine`})
+				} else if json.Unmarshal(data, &dm) != nil || (dm["values"] == nil && dm["url"] == nil) {
+					errs = append(errs, Error{Path: at + ".vega.data", Msg: `inline data must be {"values": [...]} or {"url": "..."}`})
+				}
 			}
-		default:
-			if len(p.Vega) > 0 && contains(panelTypes, p.Type) {
-				errs = append(errs, Error{Path: at + ".vega", Msg: "only chart panels take a Vega-Lite spec"})
+		case "images":
+			if p.Field == "" {
+				p.Field = "image"
 			}
+		case "markdown":
+			if strings.TrimSpace(p.Text) == "" {
+				errs = append(errs, Error{Path: at + ".text", Msg: "markdown text required"})
+			}
+		}
+		if needStreams && len(p.Streams) == 0 {
+			msg := `list of stream names or globs required, e.g. ["exp-*"]`
+			if p.Type == "chart" {
+				msg += `; or give the chart inline data: "vega": {"data": {"values": [...]}, ...}`
+			}
+			errs = append(errs, Error{Path: at + ".streams", Msg: msg})
 		}
 	}
 	return &d, errs
@@ -123,6 +151,9 @@ func Parse(raw []byte) (*Dashboard, []Error) {
 func Warnings(d *Dashboard, fieldsFor func(patterns []string) (map[string][]string, error)) ([]string, error) {
 	var warns []string
 	for i, p := range d.Panels {
+		if len(p.Streams) == 0 {
+			continue
+		}
 		at := fmt.Sprintf("panels[%d]", i)
 		matched, err := fieldsFor(p.Streams)
 		if err != nil {
@@ -132,10 +163,16 @@ func Warnings(d *Dashboard, fieldsFor func(patterns []string) (map[string][]stri
 			warns = append(warns, fmt.Sprintf("%s: %s matches no streams yet (panel stays empty until data arrives)", at, strings.Join(p.Streams, ", ")))
 			continue
 		}
-		if p.Type != "chart" {
+		var used []string
+		derived := map[string]bool{}
+		switch p.Type {
+		case "chart":
+			used, derived = vegaFields(p.Vega)
+		case "images":
+			used = []string{p.Field}
+		default:
 			continue
 		}
-		used, derived := vegaFields(p.Vega)
 		names := sortedKeys(matched)
 		for _, f := range used {
 			if derived[f] || contains(ServerFields, f) {
@@ -190,6 +227,16 @@ func vegaFields(raw json.RawMessage) (used []string, derived map[string]bool) {
 							}
 						}
 					}
+				case k == "values":
+					if rows, ok := val.([]any); ok {
+						for _, r := range rows {
+							if m, ok := r.(map[string]any); ok {
+								for f := range m {
+									derived[f] = true
+								}
+							}
+						}
+					}
 				case k == "field" && inEncoding:
 					if s, ok := val.(string); ok && !seen[s] {
 						seen[s] = true
@@ -209,7 +256,7 @@ func vegaFields(raw json.RawMessage) (used []string, derived map[string]bool) {
 	return used, derived
 }
 
-func unknownKeys(at string, obj map[string]json.RawMessage, known []string) []Error {
+func unknownKeys(at string, obj map[string]json.RawMessage, known []string, typ string) []Error {
 	var errs []Error
 	for _, k := range sortedKeys(obj) {
 		if !contains(known, k) {
@@ -217,7 +264,11 @@ func unknownKeys(at string, obj map[string]json.RawMessage, known []string) []Er
 			if at != "" {
 				p = at + "." + k
 			}
-			errs = append(errs, Error{Path: p, Msg: fmt.Sprintf("unknown key%s (valid: %s)", didYouMean(k, known), strings.Join(known, ", "))})
+			valid := "valid"
+			if typ != "" {
+				valid = fmt.Sprintf("valid for %s panels", typ)
+			}
+			errs = append(errs, Error{Path: p, Msg: fmt.Sprintf("unknown key%s (%s: %s)", didYouMean(k, known), valid, strings.Join(known, ", "))})
 		}
 	}
 	return errs

@@ -102,6 +102,7 @@ var cmdHelp = map[string]string{
 	"ls":     "pipeshare ls\n  List streams (rows, fields) and dashboards.",
 	"rm":     "pipeshare rm <name> [--stream|--dashboard]\n  Delete a stream or dashboard. Use --stream/--dashboard if both exist.",
 	"serve":  "pipeshare serve [--addr 127.0.0.1:8080] [--data ./pipeshare-data] [--retain N]\n  Run the server. --retain caps rows kept per stream (default 1000000).\n  Non-localhost addresses enable auth: a write token and read key are printed.",
+	"upload": "pipeshare upload <file>...\n  Upload images, videos or CSV/JSON files. Prints one URL path per file\n  (e.g. /a/3f2c....png) to put in a row field or a Vega-Lite data url.\n  Example:\n    img=$(pipeshare upload s.png)\n    jq -nc --arg img \"$img\" '{step: 500, image: $img}' | pipeshare push samples",
 	"docs":   "pipeshare docs\n  Print the full manual (also served at /llms.txt).",
 	"schema": "pipeshare schema\n  Print the JSON Schema of dashboard specs.",
 }
@@ -187,6 +188,14 @@ func Run(argv []string) int {
 			return usageErr(err, cmd)
 		}
 		return runLs(c, asJSON)
+	case "upload":
+		if err := a.check(); err != nil {
+			return usageErr(err, cmd)
+		}
+		if len(a.pos) == 0 {
+			return usageErr(fmt.Errorf("upload takes one or more files"), cmd)
+		}
+		return runUpload(c, a.pos, asJSON)
 	case "rm":
 		if err := a.check("stream", "dashboard"); err != nil {
 			return usageErr(err, cmd)

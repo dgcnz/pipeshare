@@ -73,14 +73,26 @@ streams that do not exist yet; it fills in when they appear.
 }
 ```
 
-- `vega` is a plain Vega-Lite spec **without** `data`; pipeshare injects the rows as a named dataset
-  `data`. Everything else in Vega-Lite works as documented — agents already know it.
+- `vega` is a plain Vega-Lite spec **without** top-level `data`; pipeshare injects the rows as a
+  named dataset `data`. Everything else in Vega-Lite works as documented — agents already know it.
+  Layers may carry their own inline data (e.g. a reference line).
+- A chart **without** `streams` is static: it must bring inline data, `{"values": [...]}` or
+  `{"url": "/a/<hash>.csv"}` (an uploaded file).
 - `streams` is a list of names or globs (`*`, `?`). Rows from all matches are merged; `_stream`
   tells them apart (color by `_stream` to compare runs).
 - `window` bounds how many recent rows per stream are loaded (default 10,000). This is the MVP's
   only large-data mechanism; no promise of arbitrary large-data semantics.
 - Panel types: `chart` (Vega-Lite), `logs` (renders `line` / `msg` / whole object as text),
-  `table`.
+  `table`, `images` (grid of image/video URLs from a row `field`, default `image`), `markdown`
+  (`text`, no streams; rendered with marked and sanitized with DOMPurify). Each type accepts only
+  its own keys; unknown keys get did-you-mean errors.
+
+**Files (assets)**: `pipeshare upload <file>` stores a file content-addressed in `<data>/assets/`
+and prints `/a/<sha256-prefix>.<ext>`. Rows reference that path; `images` panels, markdown and
+Vega-Lite (`image` mark, `data.url`) can use it. Allowed: png jpg gif webp svg mp4 webm csv json
+txt, ≤ 100 MiB. Asset URLs are unguessable hashes, so they are served **without** the read key
+(like share links), with `Content-Security-Policy: sandbox` and `nosniff` so an uploaded SVG can
+never run script in the pipeshare origin.
 
 **Validation** (`apply`, also with `--dry-run`):
 - *Errors* (reject): bad JSON, unknown panel type, missing/invalid fields of the wrapper,
@@ -103,6 +115,8 @@ streams that do not exist yet; it fills in when they appear.
 | GET    | `/api/rows?streams=a,exp-*`   | recent rows of all matching streams (`?limit=`)      |
 | GET    | `/api/live?streams=a,exp-*`   | SSE: new rows for matching streams                   |
 | GET    | `/d/{name}`, `/s/{name}`      | dashboard page / default page for a single stream    |
+| POST   | `/api/assets?name=f.png`      | upload a file (raw body) → `{"url":"/a/<hash>.png"}` |
+| GET    | `/a/{hash.ext}`               | uploaded file (no read key needed)                   |
 | GET    | `/llms.txt`                   | same text as `pipeshare docs`                        |
 
 Errors are JSON `{"error": "...", "hint": "..."}` with an actionable hint.
@@ -124,6 +138,7 @@ pipeshare apply <name> -f spec.json [--dry-run]
 pipeshare get <stream|dashboard> [--limit N]
 pipeshare ls
 pipeshare rm <stream|dashboard>
+pipeshare upload <file>...                # prints one /a/<hash>.<ext> path per file
 pipeshare docs                            # whole manual, < 2k tokens
 pipeshare schema                          # JSON Schema of the dashboard spec
 ```
@@ -171,7 +186,8 @@ wall time. Compare against Trackio and a "write your own HTML" baseline.
 - Markdown / MDX-like dashboards with whitelisted components.
 - MCP server (generate from the same schema as the CLI).
 - Scoped tokens, revocable share links, multi-user.
-- Images/video panels.
+- Arbitrary HTML artifacts (not a focus).
+- Asset garbage collection (assets are kept even when no row references them).
 
 ## 11. Milestones
 
@@ -179,6 +195,7 @@ wall time. Compare against Trackio and a "write your own HTML" baseline.
 - [x] M1 core loop: `serve`, `push`, stream page updating live
 - [x] M2 dashboards: `apply` + validation, Vega-Lite rendering, globs, `docs`/`schema`
 - [x] M3 robustness: retention, auth, push buffering/retries/idempotency (first pass)
+- [x] M3.5 richer dashboards: markdown panels, inline/static chart data, file uploads, images panel
 - [ ] M4 agent eval harness and first results
 
 Known gaps after the first scaffold:
@@ -197,3 +214,8 @@ Known gaps after the first scaffold:
   windows for now.
 - Snapshot-on-reconnect instead of durable cross-stream replay.
 - Missing data produces warnings, not errors (dashboards may precede their streams).
+- Static content needs no special mode: a stream pushed once is static; charts may carry inline data.
+- Files are uploaded separately and referenced by path from rows (not embedded in JSONL), keeping
+  streams small and the input contract plain JSON.
+- Rejected: agent-written parser plugins against a protobuf schema (new API to learn, heavy client
+  deps, Python-only). `parse.py | pipeshare push` covers it; type-change warnings may come later.
