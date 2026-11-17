@@ -271,22 +271,7 @@ function fmtStat(v) {
       : a !== 0 && (a < 1e-3 || a >= 1e6) ? v.toExponential(3) : String(Number(v.toPrecision(4)));
     return el("span", {}, s);
   }
-  if (typeof v === "string") return el("span", { className: `badge ${statusTone(v)}` }, v);
-  return el("span", {}, JSON.stringify(v));
-}
-
-// statusTone colors common status words by their first word ("done (cap)" ->
-// done). Display-only convention; unknown words get a neutral badge.
-const TONES = {
-  good: ["done", "success", "succeeded", "ok", "passed", "finished", "completed", "complete", "converged"],
-  busy: ["running", "training", "pending", "queued", "waiting", "started", "starting"],
-  bad: ["failed", "fail", "error", "errored", "crashed", "diverged", "nan", "oom", "timeout"],
-  idle: ["stopped", "cancelled", "canceled", "killed", "paused", "skipped"],
-};
-function statusTone(s) {
-  const word = (s.trim().toLowerCase().match(/^[a-z]+/) || [""])[0];
-  for (const [tone, words] of Object.entries(TONES)) if (words.includes(word)) return `tone-${tone}`;
-  return "tone-none";
+  return el("span", {}, typeof v === "object" ? JSON.stringify(v) : String(v));
 }
 
 class StatPanel extends Panel {

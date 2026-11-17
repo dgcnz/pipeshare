@@ -1,6 +1,6 @@
 :root {
   --bg: #f7f7f5; --card: #ffffff; --fg: #1d1d1b; --muted: #6b6b66; --border: #e3e2de;
-  --accent: #2f6fdb; --ok: #2a9d5b; --bad: #c94a3a; --warn: #b7791f;
+  --accent: #2f6fdb; --ok: #2a9d5b; --bad: #c94a3a;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
@@ -53,13 +53,6 @@ ul.index .meta { color: var(--muted); font-size: 12px; margin-left: 8px; }
 .stat-true { color: var(--ok); font-weight: 600; }
 .stat-false { color: var(--bad); font-weight: 600; }
 .stat-none { color: var(--muted); }
-.badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 0.85em; font-weight: 600;
-  border: 1px solid currentColor; line-height: 1.5; }
-.stat-value .badge { font-size: 18px; }
-.tone-good { color: var(--ok); }
-.tone-busy { color: var(--warn); }
-.tone-bad { color: var(--bad); }
-.tone-idle, .tone-none { color: var(--muted); }
 /* Dashboard layouts stack in panel order on narrow screens. */
 @media (max-width: 800px) {
   main.grid-layout { grid-template-areas: none !important; grid-template-columns: minmax(0, 1fr) !important; }

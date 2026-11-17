@@ -224,6 +224,8 @@ wall time. Compare against Trackio and a "write your own HTML" baseline.
 - Markdown / MDX-like dashboards with whitelisted components.
 - MCP server (generate from the same schema as the CLI).
 - Scoped tokens, revocable share links, multi-user.
+- Proper enums (declared values with meaning, e.g. for run status), replacing ad-hoc string
+  heuristics; design TBD.
 - Arbitrary HTML artifacts (not a focus).
 - Asset garbage collection (assets are kept even when no row references them).
 
@@ -263,9 +265,8 @@ Known gaps:
   windows for now.
 - Snapshot-on-reconnect instead of durable cross-stream replay.
 - Missing data produces warnings, not errors (dashboards may precede their streams).
-- `stat` shows strings as badges colored by a fixed list of common status words, matched on the
-  first word (green done/ok/…, amber running/pending/…, red failed/error/…, grey stopped/…;
-  others neutral). Display-only, not in the spec or `pipeshare docs`; producers just push words.
+- `stat` shows strings as plain text. A hardcoded "status word → color" heuristic was tried and
+  removed: it styled arbitrary strings (timestamps) and is magic. Proper enums are deferred (§10).
 - Status/convergence: conditions are computed by the producer's script and pushed as plain fields
   (e.g. `converged: true`); the `stat` panel only shows latest values. No thresholds or color rules
   in the spec (that would be invented presentation logic).
