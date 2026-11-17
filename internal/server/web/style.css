@@ -31,7 +31,7 @@ ul.index { margin: 0; padding-left: 18px; }
 ul.index li { margin: 2px 0; }
 ul.index a { color: var(--accent); font-family: var(--mono); }
 ul.index .meta { color: var(--muted); font-size: 12px; margin-left: 8px; }
-.markdown { line-height: 1.6; }
+.markdown { line-height: 1.6; overflow-x: auto; }
 .markdown > :first-child { margin-top: 0; }
 .markdown > :last-child { margin-bottom: 0; }
 .markdown h1, .markdown h2, .markdown h3 { color: var(--fg); margin: 0.8em 0 0.4em; }
