@@ -91,3 +91,6 @@ tail -F ~/scratch/runs/exp-42/train.log | python parse.py | pipeshare push exp-4
   `sqlite3 pipeshare.db ".backup backup.db"`).
 - Upgrade: build, copy, `sudo systemctl restart pipeshare`. Clients retry while it restarts;
   open dashboards reconnect by themselves.
+- Also copy the same binary to client machines (e.g. `scp pipeshare-linux ivi:bin/pipeshare`):
+  validation and rendering are server-side, but `pipeshare docs`/`schema`, which agents read, are
+  compiled into the client.
