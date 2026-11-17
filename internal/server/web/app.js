@@ -91,7 +91,11 @@ class ChartPanel extends Panel {
   async init() {
     const vl = { ...this.spec.vega, data: { name: "data" } };
     const single = vl.mark || vl.layer;
-    if (single && vl.width === undefined) vl.width = "container";
+    if (single && vl.width === undefined) {
+      vl.width = "container";
+      // fit the whole chart (incl. legend and axes) inside the card
+      if (vl.autosize === undefined) vl.autosize = { type: "fit-x", contains: "padding" };
+    }
     if (vl.$schema === undefined) vl.$schema = "https://vega.github.io/schema/vega-lite/v6.json";
     this.body.className = "chart";
     try {
@@ -110,7 +114,8 @@ class ChartPanel extends Panel {
     const remove = this.pendingRemove.filter((r) => !added.has(r));
     this.pendingAdd = [];
     this.pendingRemove = [];
-    this.view.change("data", vega.changeset().insert(add).remove(remove)).runAsync();
+    // resize() forces a relayout so legends/axes grow with new data (e.g. new streams)
+    this.view.change("data", vega.changeset().insert(add).remove(remove)).resize().runAsync();
   }
 }
 
