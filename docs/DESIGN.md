@@ -1,0 +1,199 @@
+# pipeshare — design
+
+Living document. Records decisions, the reasoning behind them, and what is deliberately deferred.
+Update it when a decision changes; keep it short.
+
+## 1. Product in one paragraph
+
+`cmd | pipeshare push <stream>` sends JSONL to a self-hosted server. Dashboards are declarative
+specs (Vega-Lite charts in a small JSON wrapper) that reference streams by name or glob and render
+live at a stable URL. Coding agents are the primary users: they write the glue (`parse.py`), push,
+`apply` a dashboard, and hand the user a URL.
+
+The core loop to prove: **pipe structured data → live URL → compose a dashboard**, measurably easier
+than existing tools (see §9).
+
+## 2. Design principles
+
+1. **Tiny, standard interface.** JSONL in, Vega-Lite out, plain HTTP that `curl` can drive. If an
+   agent can solve it with a 5-line script, pipeshare does not get a feature for it.
+2. **Token-efficient by construction.** Short `--help` with examples, docs on demand, one-line
+   default output, capped reads. Nothing loaded into agent context up front (CLI before MCP).
+3. **No imposed workflow.** No project/run hierarchy; pushing to a new name creates the stream.
+4. **Idempotent and safe to retry.** `apply` is keyed by name; every write supports `--dry-run`.
+5. **Never break the producer.** pipeshare must not block or kill the process feeding it.
+
+## 3. Data model
+
+**Stream**: named, append-only sequence of JSON objects. Created on first push.
+Name: `[A-Za-z0-9._-]{1,128}`.
+
+Each stored record is the user's object plus server fields, namespaced with `_` so they never
+collide with user fields:
+
+| field     | meaning                                          |
+|-----------|--------------------------------------------------|
+| `_seq`    | per-stream monotonically increasing integer      |
+| `_ts`     | server ingestion time (RFC 3339, UTC)            |
+| `_stream` | stream name (added when rows are served)         |
+
+Event time is whatever the user puts in their object (`step`, `time`, …); `_ts` is ingestion time.
+
+**Input contract**: one JSON *object* per line. Blank lines are skipped. Anything else is rejected
+with the line number — silently wrapping bad lines would make a broken parser look like a working
+dashboard.
+
+**Retention**: per-stream cap on rows (default 1,000,000, oldest trimmed). Configurable on `serve`.
+
+**Dashboard**: named spec, stored as JSON, decoupled from streams. A dashboard may reference
+streams that do not exist yet; it fills in when they appear.
+
+## 4. Dashboard spec
+
+```json
+{
+  "title": "Loss comparison",
+  "panels": [
+    {
+      "type": "chart",
+      "streams": ["exp-*"],
+      "window": 10000,
+      "vega": {
+        "mark": "line",
+        "encoding": {
+          "x": {"field": "step", "type": "quantitative"},
+          "y": {"field": "loss", "type": "quantitative"},
+          "color": {"field": "_stream"}
+        }
+      }
+    },
+    {"type": "logs", "streams": ["exp-42"], "window": 200},
+    {"type": "table", "streams": ["exp-42"], "window": 50}
+  ]
+}
+```
+
+- `vega` is a plain Vega-Lite spec **without** `data`; pipeshare injects the rows as a named dataset
+  `data`. Everything else in Vega-Lite works as documented — agents already know it.
+- `streams` is a list of names or globs (`*`, `?`). Rows from all matches are merged; `_stream`
+  tells them apart (color by `_stream` to compare runs).
+- `window` bounds how many recent rows per stream are loaded (default 10,000). This is the MVP's
+  only large-data mechanism; no promise of arbitrary large-data semantics.
+- Panel types: `chart` (Vega-Lite), `logs` (renders `line` / `msg` / whole object as text),
+  `table`.
+
+**Validation** (`apply`, also with `--dry-run`):
+- *Errors* (reject): bad JSON, unknown panel type, missing/invalid fields of the wrapper,
+  `vega.data` present, invalid stream pattern.
+- *Warnings* (accept): an encoded field missing from matched streams, with did-you-mean against
+  observed fields ("`los` not found in exp-41, exp-42; did you mean `loss`?"); a pattern that
+  currently matches no streams.
+
+## 5. HTTP API
+
+| method | path                          | purpose                                              |
+|--------|-------------------------------|------------------------------------------------------|
+| POST   | `/api/streams/{name}`         | append NDJSON body → `{"accepted":n,"last_seq":s}`  |
+| GET    | `/api/streams`                | list streams (name, rows, last_ts, fields)           |
+| GET    | `/api/streams/{name}`         | stream info + recent rows (`?limit=`, `?after=seq`)  |
+| DELETE | `/api/streams/{name}`         | delete stream                                        |
+| PUT    | `/api/dashboards/{name}`      | create/replace spec (`?dry_run=1`) → url + warnings  |
+| GET    | `/api/dashboards[/{name}]`    | list / fetch specs                                   |
+| DELETE | `/api/dashboards/{name}`      | delete dashboard                                     |
+| GET    | `/api/rows?streams=a,exp-*`   | recent rows of all matching streams (`?limit=`)      |
+| GET    | `/api/live?streams=a,exp-*`   | SSE: new rows for matching streams                   |
+| GET    | `/d/{name}`, `/s/{name}`      | dashboard page / default page for a single stream    |
+| GET    | `/llms.txt`                   | same text as `pipeshare docs`                        |
+
+Errors are JSON `{"error": "...", "hint": "..."}` with an actionable hint.
+
+**Live updates**: SSE. On (re)connect the browser fetches a fresh bounded snapshot, then applies
+SSE rows with `_seq` greater than what it has (per stream). No cross-stream replay cursor — simpler
+and good enough. One SSE connection per page.
+
+**Idempotent ingest**: the CLI sends `Pipeshare-Batch: <producer-id>:<n>`. The server remembers
+recent batch keys per stream and acknowledges duplicates without re-inserting. Plain `curl` without
+the header just appends.
+
+## 6. CLI
+
+```
+pipeshare serve [--addr 127.0.0.1:8080] [--data ./pipeshare-data]
+pipeshare push <stream> [--tee]          # stdin JSONL → stream
+pipeshare apply <name> -f spec.json [--dry-run]
+pipeshare get <stream|dashboard> [--limit N]
+pipeshare ls
+pipeshare rm <stream|dashboard>
+pipeshare docs                            # whole manual, < 2k tokens
+pipeshare schema                          # JSON Schema of the dashboard spec
+```
+
+- Config from env: `PIPESHARE_URL` (default `http://127.0.0.1:8080`), `PIPESHARE_TOKEN`.
+- Default output is one line, e.g. `ok exp-42 1532 rows http://host/s/exp-42`; `--json` for machines.
+- No interactive prompts. Exit codes: 0 ok, 1 usage/validation error, 2 server unreachable.
+- `push` behaviour when the server is down: keep a bounded in-memory buffer (default 10k lines),
+  retry with backoff, drop oldest with a stderr warning on overflow. **Never blocks stdin for
+  long** (a blocked pipe can stall a training job). On stdin EOF, flush with a timeout and exit.
+- `--tee` copies stdin to stdout so the user still sees their logs.
+
+## 7. Auth (MVP)
+
+- Bound to localhost (default): no auth.
+- Bound to anything else: `serve` generates a **write token** and a **read key**, persisted in the
+  data dir and printed at startup. Writes require `Authorization: Bearer <token>`
+  (`PIPESHARE_TOKEN`). Pages and reads require `?k=<read key>` (or the write token); URLs printed by
+  the CLI include it, so a URL is shareable read-only.
+- Later: per-stream / prefix-scoped tokens, revocable share links.
+
+## 8. Stack
+
+- **Go**, single binary (`CGO_ENABLED=0`): static, runs on old-glibc HPC nodes, frontend embedded.
+- **SQLite** (WAL) via `modernc.org/sqlite` (pure Go). One batching writer.
+- **SSE** for live updates.
+- **Frontend (MVP)**: one embedded HTML/JS page plus vendored `vega`, `vega-lite`, `vega-embed`.
+  No Node build step, so `go build` alone produces the binary. Move to React + Vite + shadcn only
+  when the UI outgrows a single page.
+
+Deployment reality: "no web app deployment" means *given a running pipeshare server*. Typical setup
+is `pipeshare serve` on a lab machine / cluster login node reachable from compute nodes (outbound
+HTTP only), viewed from a laptop via the read-key URL or an SSH tunnel.
+
+## 9. Agent evaluation
+
+The top priority (LLM-friendliness) is measured, not asserted. `evals/` holds tasks such as
+"here are 3 training logs; make a dashboard comparing their losses", run with Claude Code and Codex
+given only that `pipeshare` is installed. Record: first-attempt success, repair turns, tokens,
+wall time. Compare against Trackio and a "write your own HTML" baseline.
+
+## 10. Deferred (until there is a demonstrated need)
+
+- Pixel-aware downsampling (M4 / LTTB) for the simple line-chart subset; uPlot fast path.
+- Markdown / MDX-like dashboards with whitelisted components.
+- MCP server (generate from the same schema as the CLI).
+- Scoped tokens, revocable share links, multi-user.
+- Images/video panels.
+
+## 11. Milestones
+
+- [x] M0 design (this doc)
+- [x] M1 core loop: `serve`, `push`, stream page updating live
+- [x] M2 dashboards: `apply` + validation, Vega-Lite rendering, globs, `docs`/`schema`
+- [x] M3 robustness: retention, auth, push buffering/retries/idempotency (first pass)
+- [ ] M4 agent eval harness and first results
+
+Known gaps after the first scaffold:
+- Auto stream view (`/s/<name>`) picks chart fields once at page load; fields that appear later
+  need a reload. The first repeated chart's y-axis title is clipped.
+- No integration test for `push` (buffer overflow, idempotent retry) beyond manual runs.
+- No release/build tooling (cross-compiled binaries) yet.
+
+## 12. Decision log
+
+- Input is strict JSONL; no auto-parsing of `key=value` logs (agents write `parse.py`).
+- Malformed lines are rejected, not wrapped (GPT-6 Astra review).
+- Streams and dashboards are decoupled; globs kept because cross-run comparison is the core use case.
+- Vega-Lite rather than a custom chart DSL or presets; ship example specs instead.
+- Server-side downsampling deferred: it conflicts with arbitrary Vega-Lite transforms. Use bounded
+  windows for now.
+- Snapshot-on-reconnect instead of durable cross-stream replay.
+- Missing data produces warnings, not errors (dashboards may precede their streams).

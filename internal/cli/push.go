@@ -1,0 +1,258 @@
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sync"
+	"time"
+
+	"pipeshare/internal/store"
+)
+
+const (
+	batchLines    = 1000
+	flushEvery    = 500 * time.Millisecond
+	drainTimeout  = 10 * time.Second
+	maxLineWarns  = 5
+	maxRetryDelay = 10 * time.Second
+)
+
+// pusher reads stdin into a bounded buffer and sends batches in the background.
+// Reading stdin never waits on the network, so the producer is never blocked.
+type pusher struct {
+	c      *client
+	stream string
+	tee    bool
+	cap    int
+
+	mu      sync.Mutex
+	buf     [][]byte
+	eof     bool
+	eofAt   time.Time
+	wake    chan struct{}
+	dropped int
+	skipped int
+	lines   int
+	fatal   error
+}
+
+type pushSummary struct {
+	Stream  string `json:"stream"`
+	Sent    int    `json:"sent"`
+	Skipped int    `json:"skipped"`
+	Dropped int    `json:"dropped"`
+	Unsent  int    `json:"unsent"`
+	URL     string `json:"url,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+func runPush(c *client, stream string, tee bool, bufCap int, asJSON bool) int {
+	if !store.ValidName(stream) {
+		fmt.Fprintf(os.Stderr, "error: invalid stream name %q\nhint: use 1-128 characters from A-Z a-z 0-9 . _ -\n", stream)
+		return exitUsage
+	}
+	p := &pusher{c: c, stream: stream, tee: tee, cap: bufCap, wake: make(chan struct{}, 1)}
+	done := make(chan pushSummary)
+	go func() { done <- p.send() }()
+	p.read(os.Stdin)
+	sum := <-done
+
+	if asJSON {
+		b, _ := json.Marshal(sum)
+		fmt.Fprintln(os.Stderr, string(b))
+	} else {
+		msg := fmt.Sprintf("ok %s %d rows sent", stream, sum.Sent)
+		if sum.Error != "" || sum.Unsent > 0 {
+			msg = fmt.Sprintf("failed %s %d rows sent, %d unsent", stream, sum.Sent, sum.Unsent)
+		}
+		if sum.Skipped > 0 {
+			msg += fmt.Sprintf(", %d invalid lines skipped", sum.Skipped)
+		}
+		if sum.Dropped > 0 {
+			msg += fmt.Sprintf(", %d dropped (buffer full)", sum.Dropped)
+		}
+		if sum.URL != "" {
+			msg += " " + sum.URL
+		}
+		fmt.Fprintln(os.Stderr, msg)
+		if sum.Error != "" {
+			fmt.Fprintln(os.Stderr, "error:", sum.Error)
+		}
+	}
+	switch {
+	case errors.As(p.fatal, new(*netErr)):
+		return exitUnreachable
+	case sum.Error != "" || sum.Unsent > 0:
+		return exitUsage
+	}
+	return exitOK
+}
+
+func (p *pusher) read(r io.Reader) {
+	br := bufio.NewReaderSize(r, 1<<16)
+	out := bufio.NewWriter(os.Stdout)
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			if p.tee {
+				out.Write(line)
+				if br.Buffered() == 0 {
+					out.Flush()
+				}
+			}
+			p.add(line)
+		}
+		if err != nil {
+			break
+		}
+	}
+	out.Flush()
+	p.mu.Lock()
+	p.eof, p.eofAt = true, time.Now()
+	p.mu.Unlock()
+	p.signal()
+}
+
+func (p *pusher) add(line []byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lines++
+	obj, _, err := store.ParseLine(line)
+	if err != nil {
+		p.skipped++
+		if p.skipped <= maxLineWarns {
+			fmt.Fprintf(os.Stderr, "pipeshare: line %d skipped: %v\n", p.lines, err)
+		} else if p.skipped == maxLineWarns+1 {
+			fmt.Fprintln(os.Stderr, "pipeshare: more invalid lines; further warnings suppressed")
+		}
+		return
+	}
+	if obj == nil {
+		return
+	}
+	p.buf = append(p.buf, obj)
+	if len(p.buf) > p.cap {
+		n := len(p.buf) - p.cap
+		p.buf = p.buf[n:]
+		if p.dropped == 0 {
+			fmt.Fprintln(os.Stderr, "pipeshare: buffer full (server slow or unreachable); dropping oldest lines")
+		}
+		p.dropped += n
+	}
+	if len(p.buf) >= batchLines {
+		p.signal()
+	}
+}
+
+func (p *pusher) signal() {
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (p *pusher) take() (batch [][]byte, eof bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := min(len(p.buf), batchLines)
+	batch = p.buf[:n:n]
+	p.buf = p.buf[n:]
+	return batch, p.eof && len(p.buf) == 0
+}
+
+func (p *pusher) send() pushSummary {
+	sum := pushSummary{Stream: p.stream}
+	producer := randHex(6)
+	n := 0
+	tick := time.NewTicker(flushEvery)
+	defer tick.Stop()
+	for {
+		batch, last := p.take()
+		if len(batch) > 0 {
+			if p.fatal != nil {
+				sum.Unsent += len(batch) // keep draining stdin, discard
+			} else if err := p.post(batch, fmt.Sprintf("%s:%d", producer, n), &sum); err != nil {
+				p.fatal = err
+				sum.Unsent += len(batch)
+			} else {
+				n++
+			}
+		}
+		if last {
+			break
+		}
+		if len(batch) < batchLines {
+			select {
+			case <-tick.C:
+			case <-p.wake:
+			}
+		}
+	}
+	p.mu.Lock()
+	sum.Skipped, sum.Dropped = p.skipped, p.dropped
+	p.mu.Unlock()
+	if p.fatal != nil {
+		sum.Error = p.fatal.Error()
+	}
+	return sum
+}
+
+// pastDrain reports whether stdin ended more than drainTimeout ago.
+func (p *pusher) pastDrain() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.eofAt.IsZero() && time.Since(p.eofAt) > drainTimeout
+}
+
+// post sends one batch, retrying transient failures with backoff. Client
+// errors (4xx) are returned immediately; transient ones are retried until
+// stdin has ended and the drain timeout has passed.
+func (p *pusher) post(batch [][]byte, key string, sum *pushSummary) error {
+	body := bytes.Join(batch, []byte{'\n'})
+	delay := 500 * time.Millisecond
+	warned := false
+	for {
+		var resp struct {
+			URL string `json:"url"`
+		}
+		err := p.c.do("POST", "/api/streams/"+p.stream, body, map[string]string{"Pipeshare-Batch": key, "Content-Type": "application/x-ndjson"}, &resp)
+		if err == nil {
+			sum.Sent += len(batch)
+			sum.URL = p.c.url(resp.URL)
+			if warned {
+				fmt.Fprintln(os.Stderr, "pipeshare: reconnected")
+			}
+			return nil
+		}
+		var ae *apiErr
+		if errors.As(err, &ae) && ae.Status < 500 || p.pastDrain() {
+			return err
+		}
+		if !warned {
+			fmt.Fprintf(os.Stderr, "pipeshare: send failed, retrying: %v\n", firstLine(err.Error()))
+			warned = true
+		}
+		time.Sleep(delay)
+		delay = min(delay*2, maxRetryDelay)
+	}
+}
+
+func firstLine(s string) string {
+	if i := bytes.IndexByte([]byte(s), '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}

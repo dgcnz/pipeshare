@@ -1,0 +1,418 @@
+// Package server implements the pipeshare HTTP API, live updates and web UI.
+package server
+
+import (
+	"crypto/subtle"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"pipeshare/internal/docs"
+	"pipeshare/internal/spec"
+	"pipeshare/internal/store"
+)
+
+//go:embed web
+var webFS embed.FS
+
+const maxBody = 32 << 20 // 32 MiB per ingest request
+
+type Server struct {
+	Store *store.Store
+	// If WriteToken is empty, auth is disabled (localhost mode).
+	WriteToken string
+	ReadKey    string
+	hub        *hub
+}
+
+func New(st *store.Store, writeToken, readKey string) *Server {
+	return &Server{Store: st, WriteToken: writeToken, ReadKey: readKey, hub: newHub()}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/streams/{name}", s.write(s.pushStream))
+	mux.HandleFunc("GET /api/streams", s.read(s.listStreams))
+	mux.HandleFunc("GET /api/streams/{name}", s.read(s.getStream))
+	mux.HandleFunc("DELETE /api/streams/{name}", s.write(s.deleteStream))
+	mux.HandleFunc("GET /api/rows", s.read(s.rows))
+	mux.HandleFunc("GET /api/live", s.read(s.live))
+	mux.HandleFunc("PUT /api/dashboards/{name}", s.write(s.putDashboard))
+	mux.HandleFunc("GET /api/dashboards", s.read(s.listDashboards))
+	mux.HandleFunc("GET /api/dashboards/{name}", s.read(s.getDashboard))
+	mux.HandleFunc("DELETE /api/dashboards/{name}", s.write(s.deleteDashboard))
+	mux.HandleFunc("GET /llms.txt", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		io.WriteString(w, docs.Manual)
+	})
+
+	static, _ := fs.Sub(webFS, "web")
+	files := http.FileServerFS(static)
+	mux.Handle("GET /static/", http.StripPrefix("/static/", files))
+	page := s.read(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := webFS.ReadFile("web/index.html")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write(b)
+	})
+	mux.HandleFunc("GET /d/{name}", page)
+	mux.HandleFunc("GET /s/{name}", page)
+	mux.HandleFunc("GET /{$}", page)
+	return mux
+}
+
+// ---- auth ----
+
+func (s *Server) authed(r *http.Request, allowReadKey bool) bool {
+	if s.WriteToken == "" {
+		return true
+	}
+	if t, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && eq(t, s.WriteToken) {
+		return true
+	}
+	if allowReadKey {
+		k := r.URL.Query().Get("k")
+		return k != "" && (eq(k, s.ReadKey) || eq(k, s.WriteToken))
+	}
+	return false
+}
+
+func eq(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
+
+func (s *Server) read(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.authed(r, true) {
+			fail(w, 401, "unauthorized", "add ?k=<read key> to the URL or send Authorization: Bearer <token>")
+			return
+		}
+		h(w, r)
+	}
+}
+
+func (s *Server) write(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.authed(r, false) {
+			fail(w, 401, "unauthorized", "set PIPESHARE_TOKEN to the write token printed by `pipeshare serve`")
+			return
+		}
+		h(w, r)
+	}
+}
+
+// ---- helpers ----
+
+type apiError struct {
+	Error  string   `json:"error"`
+	Hint   string   `json:"hint,omitempty"`
+	Errors []string `json:"errors,omitempty"`
+}
+
+func fail(w http.ResponseWriter, code int, msg, hint string) {
+	writeJSON(w, code, apiError{Error: msg, Hint: hint})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+func (s *Server) nameOK(w http.ResponseWriter, name string) bool {
+	if !store.ValidName(name) {
+		fail(w, 400, fmt.Sprintf("invalid name %q", name), "use 1-128 characters from A-Z a-z 0-9 . _ -")
+		return false
+	}
+	return true
+}
+
+func intParam(r *http.Request, key string, def, maxV int) int {
+	v, err := strconv.Atoi(r.URL.Query().Get(key))
+	if err != nil || v <= 0 {
+		return def
+	}
+	return min(v, maxV)
+}
+
+func patterns(r *http.Request) []string {
+	var out []string
+	for _, p := range strings.Split(r.URL.Query().Get("streams"), ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// urlPath returns a page path, with the read key when auth is enabled.
+func (s *Server) urlPath(p string) string {
+	if s.ReadKey != "" {
+		return p + "?k=" + s.ReadKey
+	}
+	return p
+}
+
+// ---- streams ----
+
+func (s *Server) pushStream(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if !s.nameOK(w, name) {
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		fail(w, 413, "request body too large", "send at most 32 MiB per request; the CLI batches automatically")
+		return
+	}
+	objs, keys, err := store.ParseBody(body)
+	if err != nil {
+		fail(w, 400, err.Error(), "send one JSON object per line; nothing from this request was stored")
+		return
+	}
+	res, err := s.Store.Append(name, objs, keys, r.Header.Get("Pipeshare-Batch"))
+	if err != nil {
+		log.Printf("append %s: %v", name, err)
+		fail(w, 500, "storage error", "")
+		return
+	}
+	if len(res.Rows) > 0 {
+		s.hub.publish(name, res.Rows)
+	}
+	writeJSON(w, 200, map[string]any{
+		"accepted": res.Accepted, "last_seq": res.LastSeq, "duplicate": res.Duplicate,
+		"url": s.urlPath("/s/" + name),
+	})
+}
+
+func (s *Server) listStreams(w http.ResponseWriter, r *http.Request) {
+	ss, err := s.Store.Streams()
+	if err != nil {
+		fail(w, 500, err.Error(), "")
+		return
+	}
+	if ss == nil {
+		ss = []store.StreamInfo{}
+	}
+	writeJSON(w, 200, ss)
+}
+
+func (s *Server) getStream(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	info, err := s.Store.Stream(name)
+	if errors.Is(err, store.ErrNotFound) {
+		fail(w, 404, fmt.Sprintf("stream %q not found", name), "`pipeshare ls` lists streams")
+		return
+	} else if err != nil {
+		fail(w, 500, err.Error(), "")
+		return
+	}
+	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+	rows, err := s.Store.Recent(name, intParam(r, "limit", 5, spec.MaxWindow), after)
+	if err != nil {
+		fail(w, 500, err.Error(), "")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"stream": info, "rows": nonNil(rows), "url": s.urlPath("/s/" + name)})
+}
+
+func (s *Server) deleteStream(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if err := s.Store.DeleteStream(name); errors.Is(err, store.ErrNotFound) {
+		fail(w, 404, fmt.Sprintf("stream %q not found", name), "")
+		return
+	} else if err != nil {
+		fail(w, 500, err.Error(), "")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"deleted": name})
+}
+
+// rows returns the most recent `limit` rows of every stream matching ?streams=.
+func (s *Server) rows(w http.ResponseWriter, r *http.Request) {
+	pats := patterns(r)
+	if len(pats) == 0 {
+		fail(w, 400, "streams parameter required", "e.g. /api/rows?streams=exp-*,baseline")
+		return
+	}
+	names, err := s.Store.Match(pats)
+	if err != nil {
+		fail(w, 500, err.Error(), "")
+		return
+	}
+	limit := intParam(r, "limit", spec.DefaultWindow, spec.MaxWindow)
+	out := []store.Row{}
+	for _, n := range names {
+		rows, err := s.Store.Recent(n, limit, 0)
+		if err != nil {
+			fail(w, 500, err.Error(), "")
+			return
+		}
+		out = append(out, rows...)
+	}
+	writeJSON(w, 200, map[string]any{"streams": nonNil(names), "rows": out})
+}
+
+func nonNil[T any](xs []T) []T {
+	if xs == nil {
+		return []T{}
+	}
+	return xs
+}
+
+// ---- dashboards ----
+
+func (s *Server) putDashboard(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if !s.nameOK(w, name) {
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		fail(w, 413, "spec too large", "dashboard specs are limited to 1 MiB")
+		return
+	}
+	d, errs := spec.Parse(body)
+	if len(errs) > 0 {
+		msgs := make([]string, len(errs))
+		for i, e := range errs {
+			msgs[i] = e.String()
+		}
+		writeJSON(w, 400, apiError{Error: "invalid dashboard spec", Errors: msgs, Hint: "`pipeshare docs` has examples; `pipeshare schema` has the full schema"})
+		return
+	}
+	warns, err := spec.Warnings(d, s.Store.FieldsFor)
+	if err != nil {
+		fail(w, 500, err.Error(), "")
+		return
+	}
+	dry := r.URL.Query().Get("dry_run") != ""
+	if !dry {
+		if err := s.Store.PutDashboard(name, body); err != nil {
+			fail(w, 500, err.Error(), "")
+			return
+		}
+	}
+	writeJSON(w, 200, map[string]any{"name": name, "dry_run": dry, "warnings": nonNil(warns), "url": s.urlPath("/d/" + name)})
+}
+
+func (s *Server) listDashboards(w http.ResponseWriter, r *http.Request) {
+	ds, err := s.Store.Dashboards()
+	if err != nil {
+		fail(w, 500, err.Error(), "")
+		return
+	}
+	writeJSON(w, 200, nonNil(ds))
+}
+
+func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	d, err := s.Store.Dashboard(name)
+	if errors.Is(err, store.ErrNotFound) {
+		fail(w, 404, fmt.Sprintf("dashboard %q not found", name), "create it with `pipeshare apply "+name+" -f spec.json`")
+		return
+	} else if err != nil {
+		fail(w, 500, err.Error(), "")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"name": d.Name, "spec": d.Spec, "updated_at": d.UpdatedAt, "url": s.urlPath("/d/" + name)})
+}
+
+func (s *Server) deleteDashboard(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if err := s.Store.DeleteDashboard(name); errors.Is(err, store.ErrNotFound) {
+		fail(w, 404, fmt.Sprintf("dashboard %q not found", name), "")
+		return
+	} else if err != nil {
+		fail(w, 500, err.Error(), "")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"deleted": name})
+}
+
+// ---- live updates (SSE) ----
+
+type sub struct {
+	patterns []string
+	ch       chan []byte
+}
+
+type hub struct {
+	mu   sync.Mutex
+	subs map[*sub]struct{}
+}
+
+func newHub() *hub { return &hub{subs: map[*sub]struct{}{}} }
+
+func (h *hub) publish(stream string, rows []store.Row) {
+	msg, _ := json.Marshal(map[string]any{"stream": stream, "rows": rows})
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for sb := range h.subs {
+		if !store.MatchAny(sb.patterns, stream) {
+			continue
+		}
+		select {
+		case sb.ch <- msg:
+		default: // slow client: drop it; the browser reconnects and re-snapshots
+			delete(h.subs, sb)
+			close(sb.ch)
+		}
+	}
+}
+
+func (s *Server) live(w http.ResponseWriter, r *http.Request) {
+	pats := patterns(r)
+	if len(pats) == 0 {
+		fail(w, 400, "streams parameter required", "e.g. /api/live?streams=exp-*")
+		return
+	}
+	rc := http.NewResponseController(w)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(200)
+
+	sb := &sub{patterns: pats, ch: make(chan []byte, 256)}
+	s.hub.mu.Lock()
+	s.hub.subs[sb] = struct{}{}
+	s.hub.mu.Unlock()
+	defer func() {
+		s.hub.mu.Lock()
+		if _, ok := s.hub.subs[sb]; ok {
+			delete(s.hub.subs, sb)
+			close(sb.ch)
+		}
+		s.hub.mu.Unlock()
+	}()
+
+	io.WriteString(w, ": connected\n\n")
+	rc.Flush()
+	tick := time.NewTicker(15 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case msg, ok := <-sb.ch:
+			if !ok {
+				return
+			}
+			fmt.Fprintf(w, "event: rows\ndata: %s\n\n", msg)
+			if rc.Flush() != nil {
+				return
+			}
+		case <-tick.C:
+			io.WriteString(w, ": ping\n\n")
+			if rc.Flush() != nil {
+				return
+			}
+		}
+	}
+}

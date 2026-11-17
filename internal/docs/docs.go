@@ -1,0 +1,96 @@
+// Package docs holds the user-facing help text. Keep it short: it is read by agents.
+package docs
+
+// Help is printed by `pipeshare --help`. Keep under ~40 lines.
+const Help = `pipeshare: pipe JSONL to a live, shareable dashboard.
+
+Usage:
+  cmd | pipeshare push <stream> [--tee]     append stdin (one JSON object per line)
+  pipeshare apply <name> -f spec.json       create/replace a dashboard [--dry-run]
+  pipeshare get <stream|dashboard> [-n N]   fields + last N rows, or a dashboard spec
+  pipeshare ls                              list streams and dashboards
+  pipeshare rm <stream|dashboard>           delete
+  pipeshare serve [--addr A] [--data DIR]   run the server
+  pipeshare docs                            full manual with spec examples
+  pipeshare schema                          JSON Schema of dashboard specs
+
+Examples:
+  python train.py | pipeshare push exp-42 --tee
+  tail -F train.log | python parse.py | pipeshare push exp-42
+  pipeshare get exp-42
+  pipeshare apply losses -f losses.json
+
+Global flags: --json (machine-readable output)
+Env: PIPESHARE_URL (default http://127.0.0.1:8080), PIPESHARE_TOKEN
+`
+
+// Manual is printed by `pipeshare docs` and served at /llms.txt. Keep under ~2k tokens.
+const Manual = `# pipeshare
+
+Pipe JSONL into named streams; describe dashboards declaratively; get a stable live URL.
+
+## Pushing data
+Input is one JSON object per line. Non-JSON lines are rejected (the CLI skips them
+with a warning). If your logs aren't JSON, write a small script that converts them:
+
+  tail -F train.log | python parse.py | pipeshare push exp-42
+
+Pushing to a new name creates the stream. pipeshare never blocks the producer: if the
+server is unreachable it buffers, retries, and drops the oldest lines when full.
+--tee copies stdin to stdout. Plain curl works too:
+
+  curl --data-binary @data.jsonl $PIPESHARE_URL/api/streams/exp-42
+
+Every row gets server fields: _stream (name), _seq (per-stream counter), _ts (ingest time).
+Use ` + "`pipeshare get <stream>`" + ` to see a stream's fields and recent rows.
+
+## Dashboards
+A dashboard is JSON with a list of panels. Each panel selects streams by name or glob.
+Chart panels contain a plain Vega-Lite spec WITHOUT "data": rows from all matched streams
+are injected as one dataset. Color by _stream to compare streams.
+
+Compare the loss of all runs, plus a log tail of one run:
+
+  {
+    "title": "Loss comparison",
+    "panels": [
+      {"type": "chart", "streams": ["exp-*"],
+       "vega": {"mark": "line",
+                "encoding": {"x": {"field": "step", "type": "quantitative"},
+                             "y": {"field": "loss", "type": "quantitative"},
+                             "color": {"field": "_stream"}}}},
+      {"type": "logs", "streams": ["exp-42"]}
+    ]
+  }
+
+Several metrics side by side (standard Vega-Lite repeat):
+
+  {"type": "chart", "streams": ["exp-*"],
+   "vega": {"repeat": ["loss", "accuracy"], "columns": 2,
+            "spec": {"mark": "line", "width": 300,
+                     "encoding": {"x": {"field": "step", "type": "quantitative"},
+                                  "y": {"field": {"repeat": "repeat"}, "type": "quantitative"},
+                                  "color": {"field": "_stream"}}}}}
+
+Panel keys: type (chart|logs|table), streams (required), title, window (recent rows per
+stream; default chart 10000, logs 200, table 50), vega (chart only).
+Logs panels show the "line", "msg" or "message" field, else the whole row.
+
+  pipeshare apply losses -f losses.json --dry-run   # validate only
+  pipeshare apply losses -f losses.json             # prints the URL
+
+apply is idempotent (same name = same URL). Structural problems are errors; fields not
+(yet) present in the data are warnings, since dashboards may be created before data.
+Full schema: ` + "`pipeshare schema`" + `.
+
+## Output
+Commands print one line by default, e.g. "ok losses http://host/d/losses". Add --json for
+machine-readable output. Exit codes: 0 ok, 1 usage/validation error, 2 server unreachable.
+
+## Server
+  pipeshare serve --addr 0.0.0.0:8080 --data ./pipeshare-data
+
+On localhost no auth is needed. On any other address, serve prints a write token
+(set PIPESHARE_TOKEN on clients) and a read key; printed URLs include the read key
+(?k=...) so they can be shared read-only.
+`
