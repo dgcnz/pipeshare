@@ -64,6 +64,9 @@ sudo systemctl restart cloudflared
 Limits that matter: request bodies ≤ 100 MB on the free plan (pipeshare caps uploads at 95 MiB;
 pushes are 4 MiB batches). Live updates (SSE, heartbeat every 15 s) work through the tunnel —
 verified 2026-11-17: rows pushed from a laptop appeared in the browser within ~1 s.
+Cloudflare rewrites `Cache-Control` on `.js`/`.css` (zone "Browser Cache TTL", 4 h) and caches them
+at the edge; pipeshare therefore references UI files with a build hash (`app.js?v=<hash>`), so a
+new deploy is picked up immediately.
 
 ## 4. Clients
 

@@ -102,3 +102,33 @@ func TestAssets(t *testing.T) {
 		t.Errorf("traversal: %d", r.StatusCode)
 	}
 }
+
+func TestVersionedStatic(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ts := httptest.NewServer(New(st, "wtok", "rkey", t.TempDir()).Handler())
+	defer ts.Close()
+	resp, err := http.Get(ts.URL + "/?k=rkey")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	want := "/static/app.js?v=" + uiVersion
+	if !strings.Contains(string(page), want) || strings.Contains(string(page), "{{v}}") {
+		t.Fatalf("page does not reference %s", want)
+	}
+	for path, cc := range map[string]string{want: "immutable", "/static/app.js": "no-cache"} {
+		r, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if r.StatusCode != 200 || !strings.Contains(r.Header.Get("Cache-Control"), cc) {
+			t.Errorf("%s: %d %q, want %s", path, r.StatusCode, r.Header.Get("Cache-Control"), cc)
+		}
+	}
+}

@@ -2,8 +2,10 @@
 package server
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,11 +64,11 @@ func (s *Server) Handler() http.Handler {
 
 	static, _ := fs.Sub(webFS, "web")
 	files := http.FileServerFS(static)
-	mux.Handle("GET /static/", http.StripPrefix("/static/", noCache(files)))
+	mux.Handle("GET /static/", http.StripPrefix("/static/", staticCache(uiVersion, files)))
 	page := s.read(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := webFS.ReadFile("web/index.html")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write(b)
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Write(indexHTML)
 	})
 	mux.HandleFunc("GET /d/{name}", page)
 	mux.HandleFunc("GET /s/{name}", page)
@@ -74,11 +76,34 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// noCache makes browsers revalidate UI files, so an upgraded binary never
-// serves a new page with a stale cached app.js.
-func noCache(h http.Handler) http.Handler {
+// uiVersion is a hash of the embedded UI files. The page references them as
+// /static/x?v=<uiVersion>, so a new build always means new URLs: no browser or
+// CDN cache (Cloudflare rewrites Cache-Control on .js/.css) can serve a stale
+// app.js with a new page.
+var uiVersion, indexHTML = func() (string, []byte) {
+	h := sha256.New()
+	fs.WalkDir(webFS, "web", func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			b, _ := webFS.ReadFile(p)
+			h.Write([]byte(p))
+			h.Write(b)
+		}
+		return nil
+	})
+	v := hex.EncodeToString(h.Sum(nil))[:12]
+	page, _ := webFS.ReadFile("web/index.html")
+	return v, []byte(strings.ReplaceAll(string(page), "{{v}}", v))
+}()
+
+// staticCache lets versioned UI files be cached forever and makes anything
+// else revalidate.
+func staticCache(version string, h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-cache")
+		if r.URL.Query().Get("v") == version {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
 		h.ServeHTTP(w, r)
 	})
 }
