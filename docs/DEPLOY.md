@@ -41,13 +41,29 @@ listens on localhost only; the tunnel is the only way in.
 
 ## 3. Cloudflare Tunnel
 
-In the Cloudflare dashboard: Zero Trust → Networks → Tunnels → Create tunnel (cloudflared).
-Run the install command it shows on the VPS (`sudo cloudflared service install <token>`), then add
-a public hostname: `pipeshare.dgcnz.com` → service `http://localhost:8080`.
+**Existing locally managed tunnel** (our VPS: `/etc/cloudflared/config.yml`): back up the config,
+add an ingress rule above the final `http_status:404` rule, validate, route DNS, restart (the other
+hostnames on the tunnel blip for a few seconds):
+
+```yaml
+  - hostname: pipeshare.dgcnz.com
+    service: http://127.0.0.1:8080
+```
+
+```bash
+sudo cp -p /etc/cloudflared/config.yml /etc/cloudflared/config.yml.bak-pre-pipeshare
+cloudflared tunnel --config /etc/cloudflared/config.yml ingress validate
+cloudflared tunnel route dns <tunnel-id> pipeshare.dgcnz.com     # adds the CNAME
+sudo systemctl restart cloudflared
+```
+
+**New tunnel**: Cloudflare dashboard → Zero Trust → Networks → Tunnels → Create tunnel, run the
+`sudo cloudflared service install <token>` it shows, and add the public hostname
+`pipeshare.dgcnz.com` → `http://localhost:8080`.
 
 Limits that matter: request bodies ≤ 100 MB on the free plan (pipeshare caps uploads at 95 MiB;
-pushes are 4 MiB batches). Live updates use SSE with a heartbeat every 15 s, well within
-Cloudflare's idle timeout.
+pushes are 4 MiB batches). Live updates (SSE, heartbeat every 15 s) work through the tunnel —
+verified 2026-11-17: rows pushed from a laptop appeared in the browser within ~1 s.
 
 ## 4. Clients
 
