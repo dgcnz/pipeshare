@@ -3,6 +3,9 @@
 Living document. Records decisions, the reasoning behind them, and what is deliberately deferred.
 Update it when a decision changes; keep it short.
 
+See the [design Q&A](DESIGN_QA.md) for the reasoning behind the core workflow and
+what evidence would make us revisit it.
+
 ## 1. Product in one paragraph
 
 `cmd | pipeshare push <stream>` sends JSONL to a self-hosted server. Dashboards are declarative
