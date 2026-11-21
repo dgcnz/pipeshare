@@ -361,7 +361,15 @@ Known gaps:
     whole-document `apply` with `If-Match` prevents lost updates without inventing a patch language.
   - Evidence from real use (ivi, W&B collector): it polled every 10 min with one `push` per poll
     and `_stream` routing; it split pushes into groups of 10 streams because "one push with >20
-    streams loses rows" — most likely the 10 s drain deadline expiring on hundreds of small
-    interleaved batches. The new model (one long-running push, one stream) avoids both.
+    streams loses rows". Cause (confirmed in its log: "gave up sending 10 s after input ended"):
+    the push paused 500 ms after every short batch even with rows queued, so a backlog of short
+    batches (one per stream switch) drained at 2/s and hit the drain deadline. Fixed (pause only
+    when nothing is queued). The collector now runs as one long-lived `poll.py | stream push`
+    feeding one stream, rows tagged with `dataset` and `scene`/`cls`.
+  - The first replay also exposed wrong values the append-only streams had hidden: the collector's
+    "last epoch sent" bookkeeping was shared by two runs of the same class (Diego's and Ruthu's), so
+    every poll re-sent one run's epochs (hundreds of duplicates per epoch) and charts drew both runs
+    as one zigzag line. With incremental appends this was invisible; a full replay into a new
+    stream, compared against the old one, made it obvious. Principle 1 in practice.
 - Rejected: agent-written parser plugins against a protobuf schema (new API to learn, heavy client
   deps, Python-only). `parse.py | pipeshare push` covers it; type-change warnings may come later.
