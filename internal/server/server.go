@@ -45,7 +45,9 @@ func New(st *store.Store, writeToken, readKey, assetDir string) *Server {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/streams", s.write(s.createStream))
 	mux.HandleFunc("POST /api/streams/{name}", s.write(s.pushStream))
+	mux.HandleFunc("POST /api/streams/{name}/replace", s.write(s.replaceStream))
 	mux.HandleFunc("GET /api/streams", s.read(s.listStreams))
 	mux.HandleFunc("GET /api/streams/{name}", s.read(s.getStream))
 	mux.HandleFunc("DELETE /api/streams/{name}", s.write(s.deleteStream))
@@ -180,25 +182,26 @@ func intParam(r *http.Request, key string, def, maxV int) int {
 	return min(v, maxV)
 }
 
-// patterns parses ?streams=a,exp-* and writes an error response if invalid.
-// Only * and ? are supported, so server and browser glob matching agree.
-func patterns(w http.ResponseWriter, r *http.Request) ([]string, bool) {
-	var out []string
-	for _, p := range strings.Split(r.URL.Query().Get("streams"), ",") {
-		if p = strings.TrimSpace(p); p == "" {
+// streamIDs parses ?streams=a,b and writes an error response if invalid.
+func streamIDs(w http.ResponseWriter, r *http.Request) (map[string]bool, []string, bool) {
+	set := map[string]bool{}
+	var ids []string
+	for _, id := range strings.Split(r.URL.Query().Get("streams"), ",") {
+		if id = strings.TrimSpace(id); id == "" || set[id] {
 			continue
 		}
-		if strings.ContainsAny(p, `[]\`) {
-			fail(w, 400, fmt.Sprintf("invalid stream pattern %q", p), "patterns support only * and ?")
-			return nil, false
+		if !store.ValidName(id) {
+			fail(w, 400, fmt.Sprintf("invalid stream id %q", id), "list exact stream ids, comma-separated")
+			return nil, nil, false
 		}
-		out = append(out, p)
+		set[id] = true
+		ids = append(ids, id)
 	}
-	if len(out) == 0 {
-		fail(w, 400, "streams parameter required", "e.g. ?streams=exp-*,baseline")
-		return nil, false
+	if len(ids) == 0 {
+		fail(w, 400, "streams parameter required", "e.g. ?streams=k3f9a2bq,p81cd0xa")
+		return nil, nil, false
 	}
-	return out, true
+	return set, ids, true
 }
 
 // Bounds on one read request: rows (streams x window) and bytes.
@@ -208,7 +211,7 @@ const (
 )
 
 func tooLarge(w http.ResponseWriter) {
-	fail(w, 400, fmt.Sprintf("result larger than %d MiB", maxBytesPerRequest>>20), "lower the window/limit or match fewer streams")
+	fail(w, 400, fmt.Sprintf("result larger than %d MiB", maxBytesPerRequest>>20), "lower the window/limit or list fewer streams")
 }
 
 // urlPath returns a page path, with the read key when auth is enabled.
@@ -221,9 +224,33 @@ func (s *Server) urlPath(p string) string {
 
 // ---- streams ----
 
+// liveFor is how recently a producer must have been heard from (rows or
+// heartbeat) to count as running. The CLI sends a heartbeat every minute.
+const liveFor = 3 * time.Minute
+
+func live(si store.StreamInfo) bool {
+	t, err := time.Parse("2006-01-02T15:04:05.000000Z", si.LastSeen)
+	return err == nil && time.Since(t) < liveFor
+}
+
+func (s *Server) createStream(w http.ResponseWriter, r *http.Request) {
+	id, err := s.Store.CreateStream()
+	if err != nil {
+		fail(w, 500, err.Error(), "")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"id": id, "url": s.urlPath("/s/" + id)})
+}
+
 func (s *Server) pushStream(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if !s.nameOK(w, name) {
+		return
+	}
+	prod, num, _ := strings.Cut(r.Header.Get("Pipeshare-Batch"), ":")
+	n, err := strconv.ParseInt(num, 10, 64)
+	if prod == "" || err != nil || n < 0 {
+		fail(w, 400, "missing or invalid Pipeshare-Batch header", "format: <producer-id>:<batch number from 0>; `pipeshare stream push` sets it")
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
@@ -236,19 +263,17 @@ func (s *Server) pushStream(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error(), "send one JSON object per line; nothing from this request was stored")
 		return
 	}
-	var batch *store.Batch
-	if h := r.Header.Get("Pipeshare-Batch"); h != "" {
-		prod, num, _ := strings.Cut(h, ":")
-		n, err := strconv.ParseInt(num, 10, 64)
-		if prod == "" || err != nil || n < 0 {
-			fail(w, 400, "invalid Pipeshare-Batch header", "format: <producer-id>:<batch number from 0>")
-			return
-		}
-		batch = &store.Batch{Producer: prod, N: n}
-	}
-	res, err := s.Store.Append(name, objs, keys, batch,
+	res, err := s.Store.Append(name, objs, keys, store.Batch{Producer: prod, N: n, End: r.Header.Get("Pipeshare-End") != ""},
 		func(rows []store.Row) { s.hub.publish(name, "rows", map[string]any{"stream": name, "rows": rows}) })
-	if err != nil {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		fail(w, 404, fmt.Sprintf("stream %q not found", name), "create a stream first: id=$(pipeshare stream create)")
+		return
+	case errors.Is(err, store.ErrTaken):
+		fail(w, 409, fmt.Sprintf("stream %q already has a producer", name),
+			"each push fills its own new stream: id=$(pipeshare stream create), push to it, then `pipeshare stream replace <old> <new>`")
+		return
+	case err != nil:
 		log.Printf("append %s: %v", name, err)
 		fail(w, 500, "storage error", "")
 		return
@@ -259,35 +284,64 @@ func (s *Server) pushStream(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// usage loads streams (newest activity first) and, per dashboard, the stream
-// patterns its panels use. A stream no dashboard matches is "orphaned".
-func (s *Server) usage() ([]store.StreamInfo, map[string][]string, []store.Dashboard, error) {
+// replaceStream points every dashboard that shows stream {name} at stream ?with= instead.
+func (s *Server) replaceStream(w http.ResponseWriter, r *http.Request) {
+	old, repl := r.PathValue("name"), r.URL.Query().Get("with")
+	if !s.nameOK(w, old) || !s.nameOK(w, repl) {
+		return
+	}
+	if old == repl {
+		fail(w, 400, "old and new stream are the same", "")
+		return
+	}
+	if _, err := s.Store.Stream(repl); errors.Is(err, store.ErrNotFound) {
+		fail(w, 404, fmt.Sprintf("stream %q not found", repl), "create it with `pipeshare stream create` and push to it first")
+		return
+	} else if err != nil {
+		fail(w, 500, err.Error(), "")
+		return
+	}
+	names, err := s.Store.RewriteDashboards(func(b []byte) ([]byte, bool, error) { return spec.ReplaceStream(b, old, repl) })
+	if err != nil {
+		fail(w, 500, err.Error(), "")
+		return
+	}
+	if len(names) == 0 {
+		fail(w, 404, fmt.Sprintf("no dashboard shows stream %q", old), "`pipeshare ls` shows which dashboards use which streams")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"old": old, "new": repl, "dashboards": names})
+}
+
+// usage loads streams (newest activity first), dashboards, and per dashboard
+// the set of stream ids its panels show. A stream that no dashboard shows and
+// no running producer feeds is an orphan, safe to delete.
+func (s *Server) usage() ([]store.StreamInfo, map[string]map[string]bool, []store.Dashboard, error) {
 	ss, err := s.Store.Streams()
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	sort.SliceStable(ss, func(i, j int) bool { return ss[i].LastTS > ss[j].LastTS })
+	sort.SliceStable(ss, func(i, j int) bool { return max(ss[i].LastTS, ss[i].CreatedAt) > max(ss[j].LastTS, ss[j].CreatedAt) })
 	ds, err := s.Store.Dashboards()
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	pats := map[string][]string{}
+	uses := map[string]map[string]bool{}
 	for _, d := range ds {
-		full, err := s.Store.Dashboard(d.Name)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		if spec, errs := spec.Parse(full.Spec); len(errs) == 0 {
-			for _, p := range spec.Panels {
-				pats[d.Name] = append(pats[d.Name], p.Streams...)
+		uses[d.Name] = map[string]bool{}
+		if sp, errs := spec.Parse(d.Spec); len(errs) == 0 {
+			for _, p := range sp.Panels {
+				for _, id := range p.Streams {
+					uses[d.Name][id] = true
+				}
 			}
 		}
 	}
-	return ss, pats, ds, nil
+	return ss, uses, ds, nil
 }
 
 func (s *Server) listStreams(w http.ResponseWriter, r *http.Request) {
-	ss, pats, ds, err := s.usage()
+	ss, uses, ds, err := s.usage()
 	if err != nil {
 		fail(w, 500, err.Error(), "")
 		return
@@ -296,12 +350,12 @@ func (s *Server) listStreams(w http.ResponseWriter, r *http.Request) {
 	for i, si := range ss {
 		usedBy := []string{}
 		for _, d := range ds {
-			if store.MatchAny(pats[d.Name], si.Name) {
+			if uses[d.Name][si.ID] {
 				usedBy = append(usedBy, d.Name)
 			}
 		}
-		out[i] = map[string]any{"name": si.Name, "rows": si.Rows, "last_seq": si.LastSeq, "last_ts": si.LastTS,
-			"fields": si.Fields, "used_by": usedBy, "url": s.urlPath("/s/" + si.Name)}
+		out[i] = map[string]any{"id": si.ID, "rows": si.Rows, "last_seq": si.LastSeq, "last_ts": si.LastTS,
+			"created_at": si.CreatedAt, "live": live(si), "fields": si.Fields, "used_by": usedBy, "url": s.urlPath("/s/" + si.ID)}
 	}
 	writeJSON(w, 200, out)
 }
@@ -341,27 +395,22 @@ func (s *Server) deleteStream(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"deleted": name})
 }
 
-// rows returns the most recent `limit` rows of every stream matching ?streams=.
+// rows returns the most recent `limit` rows of each stream in ?streams=.
 func (s *Server) rows(w http.ResponseWriter, r *http.Request) {
-	pats, ok := patterns(w, r)
+	_, ids, ok := streamIDs(w, r)
 	if !ok {
 		return
 	}
-	names, err := s.Store.Match(pats)
-	if err != nil {
-		fail(w, 500, err.Error(), "")
-		return
-	}
 	limit := intParam(r, "limit", spec.DefaultWindow, spec.MaxWindow)
-	if len(names)*limit > maxRowsPerRequest {
-		fail(w, 400, fmt.Sprintf("too many rows: %d streams x %d rows exceeds %d", len(names), limit, maxRowsPerRequest),
-			"match fewer streams or lower the panel's window")
+	if len(ids)*limit > maxRowsPerRequest {
+		fail(w, 400, fmt.Sprintf("too many rows: %d streams x %d rows exceeds %d", len(ids), limit, maxRowsPerRequest),
+			"list fewer streams or lower the panel's window")
 		return
 	}
 	out := []store.Row{}
 	budget := maxBytesPerRequest
-	for _, n := range names {
-		rows, err := s.Store.Recent(n, limit, 0, budget)
+	for _, id := range ids {
+		rows, err := s.Store.Recent(id, limit, 0, budget)
 		if errors.Is(err, store.ErrTooLarge) {
 			tooLarge(w)
 			return
@@ -374,7 +423,7 @@ func (s *Server) rows(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, rows...)
 	}
-	writeJSON(w, 200, map[string]any{"streams": nonNil(names), "rows": out})
+	writeJSON(w, 200, map[string]any{"rows": out})
 }
 
 func sortStrings(xs []string) []string {
@@ -391,6 +440,9 @@ func nonNil[T any](xs []T) []T {
 
 // ---- dashboards ----
 
+// putDashboard creates or replaces a dashboard. Replacing one requires
+// If-Match with the version the writer read (`GET` returns it as ETag), so
+// concurrent writers can't silently overwrite each other.
 func (s *Server) putDashboard(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if !s.nameOK(w, name) {
@@ -400,6 +452,13 @@ func (s *Server) putDashboard(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		fail(w, 413, "spec too large", "dashboard specs are limited to 1 MiB")
 		return
+	}
+	var ifVersion int64
+	if h := r.Header.Get("If-Match"); h != "" {
+		if ifVersion, err = strconv.ParseInt(strings.Trim(h, `"`), 10, 64); err != nil || ifVersion <= 0 {
+			fail(w, 400, "invalid If-Match header", `send the version from GET, e.g. If-Match: "3"`)
+			return
+		}
 	}
 	d, errs := spec.Parse(body)
 	if len(errs) > 0 {
@@ -416,17 +475,29 @@ func (s *Server) putDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dry := r.URL.Query().Get("dry_run") != ""
-	if !dry {
-		if err := s.Store.PutDashboard(name, body); err != nil {
-			fail(w, 500, err.Error(), "")
-			return
-		}
+	version, err := s.Store.PutDashboard(name, body, ifVersion, dry)
+	var ve *store.VersionError
+	switch {
+	case errors.Is(err, store.ErrVersionRequired):
+		fail(w, 428, fmt.Sprintf("dashboard %q already exists", name),
+			fmt.Sprintf("edit what is there: `pipeshare dash get %s > d.json`, change d.json, `pipeshare dash apply %s -f d.json`", name, name))
+		return
+	case errors.As(err, &ve) && ve.Current == 0:
+		fail(w, 412, fmt.Sprintf("dashboard %q does not exist (deleted?)", name), "remove _version from the spec to create it")
+		return
+	case errors.As(err, &ve):
+		fail(w, 412, fmt.Sprintf("dashboard %q changed since you read it (you have version %d, current is %d)", name, ifVersion, ve.Current),
+			fmt.Sprintf("someone else edited it: run `pipeshare dash get %s` and redo your change on the current spec", name))
+		return
+	case err != nil:
+		fail(w, 500, err.Error(), "")
+		return
 	}
-	writeJSON(w, 200, map[string]any{"name": name, "dry_run": dry, "warnings": nonNil(warns), "url": s.urlPath("/d/" + name)})
+	writeJSON(w, 200, map[string]any{"name": name, "version": version, "dry_run": dry, "warnings": nonNil(warns), "url": s.urlPath("/d/" + name)})
 }
 
 func (s *Server) listDashboards(w http.ResponseWriter, r *http.Request) {
-	ss, pats, ds, err := s.usage()
+	ss, uses, ds, err := s.usage()
 	if err != nil {
 		fail(w, 500, err.Error(), "")
 		return
@@ -435,12 +506,12 @@ func (s *Server) listDashboards(w http.ResponseWriter, r *http.Request) {
 	for i, d := range ds {
 		n, last := 0, ""
 		for _, si := range ss {
-			if store.MatchAny(pats[d.Name], si.Name) {
+			if uses[d.Name][si.ID] {
 				n++
 				last = max(last, si.LastTS)
 			}
 		}
-		out[i] = map[string]any{"name": d.Name, "updated_at": d.UpdatedAt, "streams": n, "last_ts": last,
+		out[i] = map[string]any{"name": d.Name, "version": d.Version, "updated_at": d.UpdatedAt, "streams": n, "last_ts": last,
 			"url": s.urlPath("/d/" + d.Name)}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i]["last_ts"].(string) > out[j]["last_ts"].(string) })
@@ -451,13 +522,14 @@ func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	d, err := s.Store.Dashboard(name)
 	if errors.Is(err, store.ErrNotFound) {
-		fail(w, 404, fmt.Sprintf("dashboard %q not found", name), "create it with `pipeshare apply "+name+" -f spec.json`")
+		fail(w, 404, fmt.Sprintf("dashboard %q not found", name), "create it with `pipeshare dash apply "+name+" -f spec.json`")
 		return
 	} else if err != nil {
 		fail(w, 500, err.Error(), "")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"name": d.Name, "spec": d.Spec, "updated_at": d.UpdatedAt, "url": s.urlPath("/d/" + name)})
+	w.Header().Set("ETag", fmt.Sprintf(`"%d"`, d.Version))
+	writeJSON(w, 200, map[string]any{"name": d.Name, "spec": d.Spec, "version": d.Version, "updated_at": d.UpdatedAt, "url": s.urlPath("/d/" + name)})
 }
 
 func (s *Server) deleteDashboard(w http.ResponseWriter, r *http.Request) {
@@ -480,8 +552,8 @@ type sseMsg struct {
 }
 
 type sub struct {
-	patterns []string
-	ch       chan sseMsg
+	streams map[string]bool
+	ch      chan sseMsg
 }
 
 type hub struct {
@@ -498,7 +570,7 @@ func (h *hub) publish(stream, event string, payload any) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for sb := range h.subs {
-		if !store.MatchAny(sb.patterns, stream) {
+		if !sb.streams[stream] {
 			continue
 		}
 		select {
@@ -511,7 +583,7 @@ func (h *hub) publish(stream, event string, payload any) {
 }
 
 func (s *Server) live(w http.ResponseWriter, r *http.Request) {
-	pats, ok := patterns(w, r)
+	set, _, ok := streamIDs(w, r)
 	if !ok {
 		return
 	}
@@ -521,7 +593,7 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(200)
 
-	sb := &sub{patterns: pats, ch: make(chan sseMsg, 256)}
+	sb := &sub{streams: set, ch: make(chan sseMsg, 256)}
 	s.hub.mu.Lock()
 	s.hub.subs[sb] = struct{}{}
 	s.hub.mu.Unlock()

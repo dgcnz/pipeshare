@@ -24,11 +24,11 @@ const (
 	drainTimeout  = 10 * time.Second
 	maxLineWarns  = 5
 	maxRetryDelay = 10 * time.Second
+	heartbeat     = time.Minute // the server counts a push as running for 3 min after it was last heard
 )
 
 // pusher reads stdin into a bounded buffer and sends batches in the background.
 // Reading stdin never waits on the network, so the producer is never blocked.
-// With an empty stream name it routes each row by its "_stream" field.
 type pusher struct {
 	c      *client
 	stream string
@@ -36,7 +36,7 @@ type pusher struct {
 	cap    int
 
 	mu      sync.Mutex
-	buf     []entry
+	buf     [][]byte
 	bufSize int // bytes in buf
 	eof     bool
 	eofAt   time.Time
@@ -47,27 +47,17 @@ type pusher struct {
 	fatal   error
 }
 
-type entry struct {
-	stream string
-	data   []byte
-}
-
 type pushSummary struct {
-	Stream  string         `json:"stream,omitempty"`
-	Streams map[string]int `json:"streams,omitempty"` // rows sent per stream
-	Sent    int            `json:"sent"`
-	Skipped int            `json:"skipped"`
-	Dropped int            `json:"dropped"`
-	Unsent  int            `json:"unsent"`
-	URL     string         `json:"url,omitempty"`
-	Error   string         `json:"error,omitempty"`
+	Stream  string `json:"stream"`
+	Sent    int    `json:"sent"`
+	Skipped int    `json:"skipped"`
+	Dropped int    `json:"dropped"`
+	Unsent  int    `json:"unsent"`
+	URL     string `json:"url,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 func runPush(c *client, stream string, tee bool, bufCap int, asJSON bool) int {
-	if stream != "" && !store.ValidName(stream) {
-		fmt.Fprintf(os.Stderr, "error: invalid stream name %q\nhint: use 1-128 characters from A-Z a-z 0-9 . _ -\n", stream)
-		return exitUsage
-	}
 	p := &pusher{c: c, stream: stream, tee: tee, cap: bufCap, wake: make(chan struct{}, 1)}
 	done := make(chan pushSummary)
 	go func() { done <- p.send() }()
@@ -82,9 +72,6 @@ func runPush(c *client, stream string, tee bool, bufCap int, asJSON bool) int {
 		fmt.Println(string(b))
 	} else {
 		target := stream
-		if stream == "" {
-			target = fmt.Sprintf("%d streams,", len(sum.Streams))
-		}
 		msg := fmt.Sprintf("ok %s %d rows sent", target, sum.Sent)
 		if sum.Error != "" || sum.Unsent > 0 {
 			msg = fmt.Sprintf("failed %s %d rows sent, %d unsent", target, sum.Sent, sum.Unsent)
@@ -99,7 +86,7 @@ func runPush(c *client, stream string, tee bool, bufCap int, asJSON bool) int {
 			msg += " " + sum.URL
 		}
 		fmt.Fprintln(os.Stderr, msg)
-		if sum.Error != "" {
+		if sum.Error != "" && p.fatal == nil { // fatal errors were printed when they happened
 			fmt.Fprintln(os.Stderr, "error:", sum.Error)
 		}
 	}
@@ -175,14 +162,6 @@ func (p *pusher) add(line []byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.lines++
-	stream := p.stream
-	if stream == "" && len(bytes.TrimSpace(line)) > 0 {
-		var err error
-		if stream, line, err = splitStream(line); err != nil {
-			p.skipLocked(err)
-			return
-		}
-	}
 	obj, _, err := store.ParseLine(line)
 	if err != nil {
 		p.skipLocked(err)
@@ -191,13 +170,13 @@ func (p *pusher) add(line []byte) {
 	if obj == nil {
 		return
 	}
-	p.buf = append(p.buf, entry{stream, obj})
+	p.buf = append(p.buf, obj)
 	p.bufSize += len(obj)
 	for len(p.buf) > p.cap || p.bufSize > maxBufBytes {
 		if p.dropped == 0 {
 			fmt.Fprintln(os.Stderr, "pipeshare: buffer full (server slow or unreachable); dropping oldest lines")
 		}
-		p.bufSize -= len(p.buf[0].data)
+		p.bufSize -= len(p.buf[0])
 		p.buf = p.buf[1:]
 		p.dropped++
 	}
@@ -213,92 +192,53 @@ func (p *pusher) signal() {
 	}
 }
 
-// take removes the next batch: consecutive rows of one stream, capped by
-// lines and bytes. Rows of each stream keep their order.
-func (p *pusher) take() (stream string, batch [][]byte, eof bool) {
+// take removes the next batch, capped by lines and bytes.
+func (p *pusher) take() (batch [][]byte, eof bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	n, size := 0, 0
-	for n < len(p.buf) && n < batchLines && p.buf[n].stream == p.buf[0].stream &&
-		(n == 0 || size+len(p.buf[n].data) <= batchBytes) {
-		size += len(p.buf[n].data) + 1
-		batch = append(batch, p.buf[n].data)
+	for n < len(p.buf) && n < batchLines && (n == 0 || size+len(p.buf[n]) <= batchBytes) {
+		size += len(p.buf[n]) + 1
+		batch = append(batch, p.buf[n])
 		n++
-	}
-	if n > 0 {
-		stream = p.buf[0].stream
 	}
 	p.buf = p.buf[n:]
 	p.bufSize -= size - n
-	return stream, batch, p.eof && len(p.buf) == 0
+	return batch, p.eof && len(p.buf) == 0
 }
 
-// splitStream removes the "_stream" field from a JSON object line (keeping
-// the other fields in order) and returns its value: the target stream.
-func splitStream(line []byte) (string, []byte, error) {
-	line = bytes.TrimSpace(line)
-	if len(line) == 0 || line[0] != '{' || !json.Valid(line) {
-		return "", nil, errors.New("expected a JSON object (one per line)")
-	}
-	dec := json.NewDecoder(bytes.NewReader(line))
-	dec.Token() // {
-	var out bytes.Buffer
-	out.WriteByte('{')
-	stream, found := "", false
-	for dec.More() {
-		kt, _ := dec.Token()
-		key, _ := kt.(string)
-		var val json.RawMessage
-		if err := dec.Decode(&val); err != nil {
-			return "", nil, err
-		}
-		if key == "_stream" {
-			if json.Unmarshal(val, &stream) != nil {
-				return "", nil, errors.New(`"_stream" must be a string`)
-			}
-			found = true
-			continue
-		}
-		if out.Len() > 1 {
-			out.WriteByte(',')
-		}
-		kb, _ := json.Marshal(key)
-		out.Write(kb)
-		out.WriteByte(':')
-		out.Write(val)
-	}
-	out.WriteByte('}')
-	if !found {
-		return "", nil, errors.New(`missing "_stream" (without a stream argument, push routes each row by its "_stream" field)`)
-	}
-	if !store.ValidName(stream) {
-		return "", nil, fmt.Errorf("invalid _stream %q (use 1-128 characters from A-Z a-z 0-9 . _ -)", stream)
-	}
-	return stream, out.Bytes(), nil
-}
-
+// send posts batches until stdin has ended and the buffer is empty. It posts
+// an empty batch right away (claiming the stream, so a wrong id fails at
+// once) and whenever nothing was sent for a minute (so the server knows the
+// push is still running, however quiet the producer).
 func (p *pusher) send() pushSummary {
-	sum := pushSummary{Stream: p.stream, Streams: map[string]int{}}
+	sum := pushSummary{Stream: p.stream}
 	producer := randHex(6)
 	n := 0
+	var lastPost time.Time
 	tick := time.NewTicker(flushEvery)
 	defer tick.Stop()
 	for {
-		stream, batch, last := p.take()
+		batch, last := p.take()
 		if len(batch) > 0 && p.fatal == nil && p.pastDrain() {
 			p.setFatal(fmt.Errorf("gave up sending %d s after input ended", int(drainTimeout.Seconds())))
 		}
-		if len(batch) > 0 {
-			if p.fatal != nil {
-				sum.Unsent += len(batch) // keep draining stdin, discard
-			} else if err := p.post(stream, batch, fmt.Sprintf("%s:%d", producer, n), &sum); err != nil {
+		if p.fatal != nil {
+			sum.Unsent += len(batch) // keep draining stdin, discard
+		} else if len(batch) > 0 || (!last && time.Since(lastPost) >= heartbeat) {
+			if err := p.post(batch, fmt.Sprintf("%s:%d", producer, n), &sum); err != nil {
 				p.setFatal(err)
 				sum.Unsent += len(batch)
 			} else {
 				n++
+				lastPost = time.Now()
 			}
 		}
 		if last {
+			if p.fatal == nil && sum.Sent > 0 {
+				// tell the server this push is over, so its stream can become an orphan now
+				p.post(nil, fmt.Sprintf("%s:%d", producer, n), &sum, "Pipeshare-End", "1")
+			}
 			break
 		}
 		if len(batch) < batchLines {
@@ -313,9 +253,6 @@ func (p *pusher) send() pushSummary {
 	p.mu.Unlock()
 	if p.fatal != nil {
 		sum.Error = p.fatal.Error()
-	}
-	if p.stream != "" {
-		sum.Streams = nil
 	}
 	return sum
 }
@@ -337,9 +274,7 @@ func (p *pusher) pastDrain() bool {
 // post sends one batch, retrying transient failures with backoff. Client
 // errors (4xx) are returned immediately; transient ones are retried until
 // stdin has ended and the drain timeout has passed.
-// Batch numbers come from one counter shared by all streams, so they also
-// increase within each stream, as the server's idempotency check requires.
-func (p *pusher) post(stream string, batch [][]byte, key string, sum *pushSummary) error {
+func (p *pusher) post(batch [][]byte, key string, sum *pushSummary, hdr ...string) error {
 	body := bytes.Join(batch, []byte{'\n'})
 	delay := 500 * time.Millisecond
 	warned := false
@@ -347,13 +282,14 @@ func (p *pusher) post(stream string, batch [][]byte, key string, sum *pushSummar
 		var resp struct {
 			URL string `json:"url"`
 		}
-		err := p.c.do("POST", "/api/streams/"+stream, body, map[string]string{"Pipeshare-Batch": key, "Content-Type": "application/x-ndjson"}, &resp)
+		h := map[string]string{"Pipeshare-Batch": key, "Content-Type": "application/x-ndjson"}
+		for i := 0; i+1 < len(hdr); i += 2 {
+			h[hdr[i]] = hdr[i+1]
+		}
+		err := p.c.do("POST", "/api/streams/"+p.stream, body, h, &resp)
 		if err == nil {
 			sum.Sent += len(batch)
-			sum.Streams[stream] += len(batch)
-			if p.stream != "" {
-				sum.URL = p.c.url(resp.URL)
-			}
+			sum.URL = p.c.url(resp.URL)
 			if warned {
 				fmt.Fprintln(os.Stderr, "pipeshare: reconnected")
 			}

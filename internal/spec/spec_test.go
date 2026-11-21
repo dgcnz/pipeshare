@@ -1,12 +1,22 @@
 package spec
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
 
+// fields fakes the store: m maps existing stream ids to their fields.
 func fields(m map[string][]string) func([]string) (map[string][]string, error) {
-	return func([]string) (map[string][]string, error) { return m, nil }
+	return func(ids []string) (map[string][]string, error) {
+		out := map[string][]string{}
+		for _, id := range ids {
+			if f, ok := m[id]; ok {
+				out[id] = f
+			}
+		}
+		return out, nil
+	}
 }
 
 func TestParseErrors(t *testing.T) {
@@ -23,14 +33,17 @@ func TestParseErrors(t *testing.T) {
 }
 
 func TestValidSpec(t *testing.T) {
-	d, errs := Parse([]byte(`{"panels":[{"type":"logs","streams":["exp-*"]}]}`))
+	d, errs := Parse([]byte(`{"panels":[{"type":"logs","streams":["k3f9a2bq"]}]}`))
 	if len(errs) != 0 || d.Panels[0].Window != 200 {
 		t.Fatalf("errs=%v window=%d", errs, d.Panels[0].Window)
+	}
+	if _, errs := Parse([]byte(`{"panels":[{"type":"logs","streams":["exp-*"]}]}`)); len(errs) != 1 || !strings.Contains(errs[0].Msg, "no globs") {
+		t.Fatalf("glob must be rejected: %v", errs)
 	}
 }
 
 func TestWarnings(t *testing.T) {
-	d, _ := Parse([]byte(`{"panels":[{"type":"chart","streams":["exp-*"],"vega":{
+	d, _ := Parse([]byte(`{"panels":[{"type":"chart","streams":["exp-1","exp-2"],"vega":{
 		"transform":[{"calculate":"datum.loss*2","as":"double"}],
 		"mark":"line","encoding":{"x":{"field":"step"},"y":{"field":"los"},"color":{"field":"_stream"},"size":{"field":"double"},"opacity":{"field":"acc"}}}}]}`))
 	warns, _ := Warnings(d, fields(map[string][]string{"exp-1": {"step", "loss", "acc"}, "exp-2": {"step", "loss"}}))
@@ -47,9 +60,9 @@ func TestWarnings(t *testing.T) {
 }
 
 func TestWarnNoStreams(t *testing.T) {
-	d, _ := Parse([]byte(`{"panels":[{"type":"logs","streams":["future"]}]}`))
-	warns, _ := Warnings(d, fields(map[string][]string{}))
-	if len(warns) != 1 || !strings.Contains(warns[0], "matches no streams yet") {
+	d, _ := Parse([]byte(`{"panels":[{"type":"logs","streams":["here","future"]}]}`))
+	warns, _ := Warnings(d, fields(map[string][]string{"here": {"x"}}))
+	if len(warns) != 1 || !strings.Contains(warns[0], "no stream future") {
 		t.Fatalf("warns=%v", warns)
 	}
 }
@@ -59,7 +72,7 @@ func TestNewPanelTypes(t *testing.T) {
 		{"type":"markdown","text":"# Notes"},
 		{"type":"chart","vega":{"data":{"values":[{"a":1}]},"mark":"bar","encoding":{"x":{"field":"a"}}}},
 		{"type":"images","streams":["samples"]},
-		{"type":"stat","streams":["exp-*"],"fields":["converged","loss"]}]}`))
+		{"type":"stat","streams":["exp"],"fields":["converged","loss"],"by":"run"}]}`))
 	if len(errs) != 0 {
 		t.Fatalf("unexpected errors: %v", errs)
 	}
@@ -74,7 +87,7 @@ func TestNewPanelTypes(t *testing.T) {
 		all += e.String() + "\n"
 	}
 	for _, want := range []string{"panels[0].streams: unknown key", "panels[0].text: markdown text required",
-		`panels[1].streams: list of stream names`, `inline data: "vega"`, `panels[2].vega.data: use either`, "panels[3].field: unknown key", "panels[4].fields: list of fields"} {
+		`panels[1].streams: list of stream ids`, `inline data: "vega"`, `panels[2].vega.data: use either`, "panels[3].field: unknown key", "panels[4].fields: list of fields"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("missing %q in:\n%s", want, all)
 		}
@@ -83,10 +96,10 @@ func TestNewPanelTypes(t *testing.T) {
 
 func TestInlineLayerAndImageWarnings(t *testing.T) {
 	d, _ := Parse([]byte(`{"panels":[
-		{"type":"chart","streams":["exp-*"],"vega":{"layer":[
+		{"type":"chart","streams":["exp-1"],"vega":{"layer":[
 			{"mark":"line","encoding":{"y":{"field":"loss"}}},
 			{"data":{"values":[{"baseline":0.5}]},"mark":"rule","encoding":{"y":{"field":"baseline"}}}]}},
-		{"type":"images","streams":["exp-*"],"field":"img"}]}`))
+		{"type":"images","streams":["exp-1"],"field":"img"}]}`))
 	warns, _ := Warnings(d, fields(map[string][]string{"exp-1": {"loss", "image"}}))
 	got := strings.Join(warns, "\n")
 	if strings.Contains(got, "baseline") {
@@ -127,5 +140,27 @@ func TestLayout(t *testing.T) {
 		if !strings.Contains(all, want) {
 			t.Errorf("missing %q in:\n%s", want, all)
 		}
+	}
+}
+
+func TestReplaceStream(t *testing.T) {
+	in := []byte(`{"title":"t","panels":[{"type":"logs","streams":["a","b"]},{"type":"stat","streams":["c"],"fields":["x"]},{"type":"chart","streams":["b","a"],"vega":{"mark":"line"}}]}`)
+	out, changed, err := ReplaceStream(in, "a", "b")
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	var d struct {
+		Title  string
+		Panels []struct{ Streams []string }
+	}
+	json.Unmarshal(out, &d)
+	if d.Title != "t" || strings.Join(d.Panels[0].Streams, ",") != "b" || d.Panels[1].Streams[0] != "c" || strings.Join(d.Panels[2].Streams, ",") != "b" {
+		t.Fatalf("got %s", out)
+	}
+	if strings.Index(string(out), `"title"`) > strings.Index(string(out), `"panels"`) {
+		t.Fatalf("key order changed: %s", out)
+	}
+	if _, changed, _ := ReplaceStream(in, "zz", "b"); changed {
+		t.Fatal("no panel lists zz")
 	}
 }

@@ -3,11 +3,12 @@ package store
 
 import (
 	"bytes"
+	"crypto/rand"
 	"database/sql"
+	"encoding/base32"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path"
 	"regexp"
 	"strings"
 	"sync"
@@ -18,8 +19,17 @@ import (
 
 var nameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
-// ValidName reports whether s is a valid stream or dashboard name.
+// ValidName reports whether s is a valid stream id or dashboard name.
 func ValidName(s string) bool { return nameRe.MatchString(s) && s != "." && s != ".." }
+
+var idEnc = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+
+// newID returns a random 8-character stream id (40 bits).
+func newID() string {
+	b := make([]byte, 5)
+	rand.Read(b)
+	return idEnc.EncodeToString(b)
+}
 
 // MaxLine is the largest accepted JSONL line. Big payloads (images, files)
 // belong in uploaded assets, referenced from rows by URL.
@@ -29,6 +39,19 @@ const MaxLine = 1 << 20
 const tsFormat = "2006-01-02T15:04:05.000000Z"
 
 var ErrNotFound = errors.New("not found")
+
+// ErrTaken means a stream already belongs to another producer.
+var ErrTaken = errors.New("stream has another producer")
+
+// ErrVersionRequired means a dashboard exists and the write did not say
+// which version it replaces.
+var ErrVersionRequired = errors.New("version required")
+
+// VersionError means a dashboard write was based on a version that is not
+// the current one (Current is 0 if the dashboard does not exist).
+type VersionError struct{ Current int64 }
+
+func (e *VersionError) Error() string { return fmt.Sprintf("current version is %d", e.Current) }
 
 // ErrTooLarge means a read exceeded its byte budget.
 var ErrTooLarge = errors.New("result too large")
@@ -60,17 +83,20 @@ func (r Row) MarshalJSON() ([]byte, error) {
 
 // StreamInfo summarises a stream.
 type StreamInfo struct {
-	Name    string   `json:"name"`
-	Rows    int64    `json:"rows"`
-	LastSeq int64    `json:"last_seq"`
-	LastTS  string   `json:"last_ts"`
-	Fields  []string `json:"fields"`
+	ID        string   `json:"id"`
+	Rows      int64    `json:"rows"`
+	LastSeq   int64    `json:"last_seq"`
+	LastTS    string   `json:"last_ts"`   // last row
+	LastSeen  string   `json:"last_seen"` // last request from its producer (rows or heartbeat)
+	CreatedAt string   `json:"created_at"`
+	Fields    []string `json:"fields"`
 }
 
 // Dashboard is a stored dashboard spec.
 type Dashboard struct {
 	Name      string          `json:"name"`
 	Spec      json.RawMessage `json:"spec"`
+	Version   int64           `json:"version"`
 	UpdatedAt string          `json:"updated_at"`
 }
 
@@ -96,7 +122,7 @@ func Open(file string) (*Store, error) {
 func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) migrate() error {
-	_, err := s.db.Exec(`
+	if _, err := s.db.Exec(`
 CREATE TABLE IF NOT EXISTS streams (
   name TEXT PRIMARY KEY,
   last_seq INTEGER NOT NULL DEFAULT 0,
@@ -115,19 +141,33 @@ CREATE TABLE IF NOT EXISTS fields (
   field TEXT NOT NULL,
   PRIMARY KEY (stream, field)
 ) WITHOUT ROWID;
-DROP TABLE IF EXISTS batches;
-CREATE TABLE IF NOT EXISTS producers (
-  stream TEXT NOT NULL REFERENCES streams(name) ON DELETE CASCADE,
-  producer TEXT NOT NULL,
-  last_batch INTEGER NOT NULL,
-  last_seq INTEGER NOT NULL,
-  PRIMARY KEY (stream, producer)
-) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS dashboards (
   name TEXT PRIMARY KEY,
   spec TEXT NOT NULL,
   updated_at TEXT NOT NULL
-);`)
+);`); err != nil {
+		return err
+	}
+	// Streams have one producer (one `push` process) for life. Streams from
+	// before that rule get the producer "closed", so nothing can push to them.
+	for _, c := range []struct{ table, col, def string }{
+		{"streams", "producer", "TEXT NOT NULL DEFAULT 'closed'"},
+		{"streams", "last_batch", "INTEGER NOT NULL DEFAULT -1"},
+		{"streams", "last_seen", "TEXT NOT NULL DEFAULT ''"},
+		{"streams", "created_at", "TEXT NOT NULL DEFAULT ''"},
+		{"dashboards", "version", "INTEGER NOT NULL DEFAULT 1"},
+	} {
+		var n int
+		if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, c.table, c.col).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			if _, err := s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", c.table, c.col, c.def)); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := s.db.Exec(`DROP TABLE IF EXISTS producers; DROP TABLE IF EXISTS batches;`)
 	return err
 }
 
@@ -195,20 +235,39 @@ type AppendResult struct {
 	Rows      []Row `json:"-"`
 }
 
-// Batch identifies a client batch for idempotent retries. A producer (one
-// `pipeshare push` process) numbers its batches 0, 1, 2, ... and sends them in
-// order, so remembering the highest applied number per producer is enough.
+// Batch identifies a client batch. A producer (one `pipeshare push` process)
+// numbers its batches 0, 1, 2, ... and sends them in order, so remembering the
+// highest applied number is enough to make retries idempotent.
 type Batch struct {
 	Producer string
 	N        int64
+	End      bool // the producer's last batch: it is no longer running
 }
 
-// Append adds objects to a stream, creating it if needed. If b is non-nil and
-// that batch (or a later one) from the producer was already applied, nothing
-// is inserted.
+// CreateStream creates an empty stream with a new random id.
+func (s *Store) CreateStream() (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC().Format(tsFormat)
+	for {
+		id := newID()
+		res, err := s.db.Exec(`INSERT OR IGNORE INTO streams(name, producer, created_at) VALUES (?, '', ?)`, id, now)
+		if err != nil {
+			return "", err
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			return id, nil
+		}
+	}
+}
+
+// Append adds objects to an existing stream. The first producer to append
+// owns the stream; others get ErrTaken. A batch the producer already applied
+// is not inserted again. An empty batch is a heartbeat: it only marks the
+// producer as alive.
 // onCommit (optional) runs with the new rows after commit while the write lock
 // is still held, so live subscribers see batches in commit order.
-func (s *Store) Append(stream string, objs [][]byte, keys map[string]bool, b *Batch, onCommit func([]Row)) (*AppendResult, error) {
+func (s *Store) Append(stream string, objs [][]byte, keys map[string]bool, b Batch, onCommit func([]Row)) (*AppendResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
@@ -217,24 +276,22 @@ func (s *Store) Append(stream string, objs [][]byte, keys map[string]bool, b *Ba
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO streams(name) VALUES (?)`, stream); err != nil {
+	var lastSeq, lastBatch int64
+	var producer string
+	err = tx.QueryRow(`SELECT last_seq, producer, last_batch FROM streams WHERE name=?`, stream).Scan(&lastSeq, &producer, &lastBatch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	} else if err != nil {
 		return nil, err
 	}
-	var lastSeq int64
-	if err := tx.QueryRow(`SELECT last_seq FROM streams WHERE name=?`, stream).Scan(&lastSeq); err != nil {
-		return nil, err
+	if producer != "" && producer != b.Producer {
+		return nil, ErrTaken
 	}
-	if b != nil {
-		var lastBatch, seq int64
-		err := tx.QueryRow(`SELECT last_batch, last_seq FROM producers WHERE stream=? AND producer=?`, stream, b.Producer).Scan(&lastBatch, &seq)
-		if err == nil && b.N <= lastBatch {
-			return &AppendResult{Accepted: 0, LastSeq: seq, Duplicate: true}, nil
-		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
+	now := time.Now().UTC().Format(tsFormat)
+	if b.N <= lastBatch {
+		return &AppendResult{LastSeq: lastSeq, Duplicate: true}, nil
 	}
 
-	ts := time.Now().UTC().Format(tsFormat)
 	ins, err := tx.Prepare(`INSERT INTO records(stream, seq, ts, data) VALUES (?,?,?,?)`)
 	if err != nil {
 		return nil, err
@@ -243,18 +300,23 @@ func (s *Store) Append(stream string, objs [][]byte, keys map[string]bool, b *Ba
 	rows := make([]Row, 0, len(objs))
 	for _, o := range objs {
 		lastSeq++
-		if _, err := ins.Exec(stream, lastSeq, ts, string(o)); err != nil {
+		if _, err := ins.Exec(stream, lastSeq, now, string(o)); err != nil {
 			return nil, err
 		}
-		rows = append(rows, Row{Stream: stream, Seq: lastSeq, TS: ts, Data: o})
+		rows = append(rows, Row{Stream: stream, Seq: lastSeq, TS: now, Data: o})
 	}
 	for k := range keys {
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO fields(stream, field) VALUES (?,?)`, stream, k); err != nil {
 			return nil, err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE streams SET last_seq=?, rows=rows+?, last_ts=CASE WHEN ?>0 THEN ? ELSE last_ts END WHERE name=?`,
-		lastSeq, len(objs), len(objs), ts, stream); err != nil {
+	seen := now
+	if b.End {
+		seen = ""
+	}
+	if _, err := tx.Exec(`UPDATE streams SET producer=?, last_batch=?, last_seen=?, last_seq=?, rows=rows+?,
+		last_ts=CASE WHEN ?>0 THEN ? ELSE last_ts END WHERE name=?`,
+		b.Producer, b.N, seen, lastSeq, len(objs), len(objs), now, stream); err != nil {
 		return nil, err
 	}
 	if s.Retain > 0 {
@@ -266,13 +328,6 @@ func (s *Store) Append(stream string, objs [][]byte, keys map[string]bool, b *Ba
 			if _, err := tx.Exec(`UPDATE streams SET rows=rows-? WHERE name=?`, n, stream); err != nil {
 				return nil, err
 			}
-		}
-	}
-	if b != nil {
-		if _, err := tx.Exec(`INSERT INTO producers(stream, producer, last_batch, last_seq) VALUES (?,?,?,?)
-			ON CONFLICT(stream, producer) DO UPDATE SET last_batch=excluded.last_batch, last_seq=excluded.last_seq`,
-			stream, b.Producer, b.N, lastSeq); err != nil {
-			return nil, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -317,8 +372,9 @@ func (s *Store) Recent(stream string, limit int, after int64, maxBytes int) ([]R
 }
 
 func (s *Store) Stream(name string) (*StreamInfo, error) {
-	si := &StreamInfo{Name: name}
-	err := s.db.QueryRow(`SELECT rows, last_seq, last_ts FROM streams WHERE name=?`, name).Scan(&si.Rows, &si.LastSeq, &si.LastTS)
+	si := &StreamInfo{ID: name}
+	err := s.db.QueryRow(`SELECT rows, last_seq, last_ts, last_seen, created_at FROM streams WHERE name=?`, name).
+		Scan(&si.Rows, &si.LastSeq, &si.LastTS, &si.LastSeen, &si.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
@@ -346,14 +402,14 @@ func (s *Store) Fields(stream string) ([]string, error) {
 }
 
 func (s *Store) Streams() ([]StreamInfo, error) {
-	q, err := s.db.Query(`SELECT name, rows, last_seq, last_ts FROM streams ORDER BY name`)
+	q, err := s.db.Query(`SELECT name, rows, last_seq, last_ts, last_seen, created_at FROM streams ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
 	var out []StreamInfo
 	for q.Next() {
 		var si StreamInfo
-		if err := q.Scan(&si.Name, &si.Rows, &si.LastSeq, &si.LastTS); err != nil {
+		if err := q.Scan(&si.ID, &si.Rows, &si.LastSeq, &si.LastTS, &si.LastSeen, &si.CreatedAt); err != nil {
 			q.Close()
 			return nil, err
 		}
@@ -361,41 +417,11 @@ func (s *Store) Streams() ([]StreamInfo, error) {
 	}
 	q.Close()
 	for i := range out {
-		if out[i].Fields, err = s.Fields(out[i].Name); err != nil {
+		if out[i].Fields, err = s.Fields(out[i].ID); err != nil {
 			return nil, err
 		}
 	}
 	return out, nil
-}
-
-// Match returns the names of existing streams matching any of the patterns.
-func (s *Store) Match(patterns []string) ([]string, error) {
-	q, err := s.db.Query(`SELECT name FROM streams ORDER BY name`)
-	if err != nil {
-		return nil, err
-	}
-	defer q.Close()
-	var out []string
-	for q.Next() {
-		var n string
-		if err := q.Scan(&n); err != nil {
-			return nil, err
-		}
-		if MatchAny(patterns, n) {
-			out = append(out, n)
-		}
-	}
-	return out, q.Err()
-}
-
-// MatchAny reports whether name matches any glob pattern.
-func MatchAny(patterns []string, name string) bool {
-	for _, p := range patterns {
-		if ok, _ := path.Match(p, name); ok {
-			return true
-		}
-	}
-	return false
 }
 
 // DeleteStream removes a stream; onDelete runs under the write lock so no
@@ -416,19 +442,80 @@ func (s *Store) DeleteStream(name string, onDelete func()) error {
 	return nil
 }
 
-func (s *Store) PutDashboard(name string, spec []byte) error {
+// PutDashboard creates or replaces a dashboard and returns its new version.
+// Replacing requires the version being replaced (ifVersion > 0): a writer
+// that has not seen the latest version gets an error instead of silently
+// overwriting someone else's change. Creating requires ifVersion == 0.
+func (s *Store) PutDashboard(name string, spec []byte, ifVersion int64, dryRun bool) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec(`INSERT INTO dashboards(name, spec, updated_at) VALUES (?,?,?)
-		ON CONFLICT(name) DO UPDATE SET spec=excluded.spec, updated_at=excluded.updated_at`,
+	var cur int64
+	err := s.db.QueryRow(`SELECT version FROM dashboards WHERE name=?`, name).Scan(&cur)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	switch {
+	case cur > 0 && ifVersion == 0:
+		return 0, ErrVersionRequired
+	case ifVersion != cur:
+		return 0, &VersionError{Current: cur}
+	}
+	if dryRun {
+		return cur, nil
+	}
+	_, err = s.db.Exec(`INSERT INTO dashboards(name, spec, updated_at, version) VALUES (?,?,?,1)
+		ON CONFLICT(name) DO UPDATE SET spec=excluded.spec, updated_at=excluded.updated_at, version=version+1`,
 		name, string(spec), time.Now().UTC().Format(time.RFC3339))
-	return err
+	return cur + 1, err
+}
+
+// RewriteDashboards applies fn to every dashboard spec in one transaction and
+// stores (with a new version) those it changed. It returns their names.
+func (s *Store) RewriteDashboards(fn func(spec []byte) ([]byte, bool, error)) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	q, err := tx.Query(`SELECT name, spec FROM dashboards ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	type upd struct{ name, spec string }
+	var ups []upd
+	for q.Next() {
+		var name, spec string
+		if err := q.Scan(&name, &spec); err != nil {
+			q.Close()
+			return nil, err
+		}
+		out, changed, err := fn([]byte(spec))
+		if err != nil {
+			q.Close()
+			return nil, fmt.Errorf("dashboard %s: %w", name, err)
+		}
+		if changed {
+			ups = append(ups, upd{name, string(out)})
+		}
+	}
+	q.Close()
+	var names []string
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, u := range ups {
+		if _, err := tx.Exec(`UPDATE dashboards SET spec=?, updated_at=?, version=version+1 WHERE name=?`, u.spec, now, u.name); err != nil {
+			return nil, err
+		}
+		names = append(names, u.name)
+	}
+	return names, tx.Commit()
 }
 
 func (s *Store) Dashboard(name string) (*Dashboard, error) {
 	d := &Dashboard{Name: name}
 	var spec string
-	err := s.db.QueryRow(`SELECT spec, updated_at FROM dashboards WHERE name=?`, name).Scan(&spec, &d.UpdatedAt)
+	err := s.db.QueryRow(`SELECT spec, version, updated_at FROM dashboards WHERE name=?`, name).Scan(&spec, &d.Version, &d.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
@@ -439,7 +526,7 @@ func (s *Store) Dashboard(name string) (*Dashboard, error) {
 }
 
 func (s *Store) Dashboards() ([]Dashboard, error) {
-	q, err := s.db.Query(`SELECT name, updated_at FROM dashboards ORDER BY name`)
+	q, err := s.db.Query(`SELECT name, spec, version, updated_at FROM dashboards ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -447,9 +534,11 @@ func (s *Store) Dashboards() ([]Dashboard, error) {
 	var out []Dashboard
 	for q.Next() {
 		var d Dashboard
-		if err := q.Scan(&d.Name, &d.UpdatedAt); err != nil {
+		var spec string
+		if err := q.Scan(&d.Name, &spec, &d.Version, &d.UpdatedAt); err != nil {
 			return nil, err
 		}
+		d.Spec = json.RawMessage(spec)
 		out = append(out, d)
 	}
 	return out, q.Err()
@@ -468,19 +557,22 @@ func (s *Store) DeleteDashboard(name string) error {
 	return nil
 }
 
-// FieldsFor returns, for each matching stream, its observed fields.
-func (s *Store) FieldsFor(patterns []string) (map[string][]string, error) {
-	names, err := s.Match(patterns)
-	if err != nil {
-		return nil, err
-	}
+// FieldsFor returns the observed fields of each existing stream in ids.
+func (s *Store) FieldsFor(ids []string) (map[string][]string, error) {
 	out := map[string][]string{}
-	for _, n := range names {
-		f, err := s.Fields(n)
+	for _, id := range ids {
+		var n int
+		if err := s.db.QueryRow(`SELECT count(*) FROM streams WHERE name=?`, id).Scan(&n); err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			continue
+		}
+		f, err := s.Fields(id)
 		if err != nil {
 			return nil, err
 		}
-		out[n] = f
+		out[id] = f
 	}
 	return out, nil
 }

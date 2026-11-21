@@ -82,8 +82,12 @@ On the cluster, copy the same Linux binary to `~/bin/pipeshare`. Training runs o
 writes its log to the shared filesystem; the login node follows it (keep it alive with tmux):
 
 ```bash
-tail -F ~/scratch/runs/exp-42/train.log | python parse.py | pipeshare push exp-42
+id=$(pipeshare stream create)
+tail -n+1 -F ~/scratch/runs/exp-42/train.log | python parse.py | pipeshare stream push $id
 ```
+
+If the tail dies (login-node reboot), start it again into a new stream and
+`pipeshare stream replace <old> <new>`.
 
 ## 5. Backups and upgrades
 

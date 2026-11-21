@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,43 +13,62 @@ import (
 	"pipeshare/internal/store"
 )
 
-func TestAuth(t *testing.T) {
+// testAPI runs a server and returns a request helper (write token, batch
+// header and If-Match given as extra header pairs).
+func testAPI(t *testing.T) func(method, path, body string, hdr ...string) (int, any) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	t.Cleanup(func() { st.Close() })
 	ts := httptest.NewServer(New(st, "wtok", "rkey", t.TempDir()).Handler())
-	defer ts.Close()
-
-	req := func(method, path, token string) int {
-		r, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(`{"x":1}`))
-		if token != "" {
-			r.Header.Set("Authorization", "Bearer "+token)
+	t.Cleanup(ts.Close)
+	return func(method, path, body string, hdr ...string) (int, any) {
+		r, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		for i := 0; i+1 < len(hdr); i += 2 {
+			r.Header.Set(hdr[i], hdr[i+1])
 		}
 		resp, err := http.DefaultClient.Do(r)
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp.Body.Close()
-		return resp.StatusCode
+		defer resp.Body.Close()
+		var out any
+		json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+}
+
+const auth = "Authorization"
+
+func TestAuth(t *testing.T) {
+	do := testAPI(t)
+	if code, _ := do("POST", "/api/streams", "", auth, "Bearer wrong"); code != 401 {
+		t.Fatalf("create with bad token: %d", code)
+	}
+	_, res := do("POST", "/api/streams", "", auth, "Bearer wtok")
+	id, _ := res.(map[string]any)["id"].(string)
+	if len(id) != 8 {
+		t.Fatalf("create: %v", res)
 	}
 	cases := []struct {
-		method, path, token string
-		want                int
+		method, path string
+		hdr          []string
+		want         int
 	}{
-		{"POST", "/api/streams/a", "", 401},
-		{"POST", "/api/streams/a?k=rkey", "", 401}, // read key cannot write
-		{"POST", "/api/streams/a", "wtok", 200},
-		{"GET", "/api/streams/a", "", 401},
-		{"GET", "/api/streams/a?k=rkey", "", 200},
-		{"GET", "/s/a?k=rkey", "", 200},
-		{"GET", "/s/a?k=wrong", "", 401},
-		{"POST", "/api/streams/bad%20name", "wtok", 400},
+		{"POST", "/api/streams/" + id, []string{"Pipeshare-Batch", "p:0"}, 401},
+		{"POST", "/api/streams/" + id + "?k=rkey", []string{"Pipeshare-Batch", "p:0"}, 401}, // read key cannot write
+		{"POST", "/api/streams/" + id, []string{auth, "Bearer wtok"}, 400},                  // batch header required
+		{"POST", "/api/streams/" + id, []string{auth, "Bearer wtok", "Pipeshare-Batch", "p:0"}, 200},
+		{"GET", "/api/streams/" + id, nil, 401},
+		{"GET", "/api/streams/" + id + "?k=rkey", nil, 200},
+		{"GET", "/s/" + id + "?k=rkey", nil, 200},
+		{"GET", "/s/" + id + "?k=wrong", nil, 401},
+		{"POST", "/api/streams/bad%20name", []string{auth, "Bearer wtok", "Pipeshare-Batch", "p:0"}, 400},
 	}
 	for _, c := range cases {
-		if got := req(c.method, c.path, c.token); got != c.want {
-			t.Errorf("%s %s token=%q: got %d want %d", c.method, c.path, c.token, got, c.want)
+		if got, _ := do(c.method, c.path, `{"x":1}`, c.hdr...); got != c.want {
+			t.Errorf("%s %s %v: got %d want %d", c.method, c.path, c.hdr, got, c.want)
 		}
 	}
 }
@@ -133,47 +153,62 @@ func TestVersionedStatic(t *testing.T) {
 	}
 }
 
-func TestStreamUsage(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
-	if err != nil {
-		t.Fatal(err)
+func TestStreamsAndDashboards(t *testing.T) {
+	do := testAPI(t)
+	w := []string{auth, "Bearer wtok"}
+	create := func() string {
+		_, res := do("POST", "/api/streams", "", w...)
+		return res.(map[string]any)["id"].(string)
 	}
-	defer st.Close()
-	srv := New(st, "wtok", "rkey", t.TempDir())
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-	do := func(method, path, body string) *http.Response {
-		r, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
-		r.Header.Set("Authorization", "Bearer wtok")
-		resp, err := http.DefaultClient.Do(r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return resp
+	push := func(id, producer string) int {
+		code, _ := do("POST", "/api/streams/"+id, `{"x":1}`, append(w, "Pipeshare-Batch", producer+":0")...)
+		return code
 	}
-	for _, n := range []string{"exp-1", "exp-2", "old"} {
-		do("POST", "/api/streams/"+n, `{"x":1}`).Body.Close()
+	a, b, idle := create(), create(), create()
+	if push(a, "p") != 200 || push(a, "q") != 409 || push(b, "q") != 200 || push("nope1234", "p") != 404 {
+		t.Fatal("one producer per stream; unknown streams rejected")
 	}
-	do("PUT", "/api/dashboards/d", `{"panels":[{"type":"logs","streams":["exp-*"]}]}`).Body.Close()
-	resp := do("GET", "/api/streams", "")
-	var streams []struct {
-		Name   string   `json:"name"`
-		UsedBy []string `json:"used_by"`
+	spec := `{"title":"t","panels":[{"type":"logs","streams":["` + a + `"]}]}`
+	if code, _ := do("PUT", "/api/dashboards/d", spec, w...); code != 200 {
+		t.Fatalf("create dashboard: %d", code)
 	}
-	json.NewDecoder(resp.Body).Decode(&streams)
-	resp.Body.Close()
-	used := map[string]int{}
-	for _, s := range streams {
-		used[s.Name] = len(s.UsedBy)
+	if code, _ := do("PUT", "/api/dashboards/d", spec, w...); code != 428 {
+		t.Fatalf("blind overwrite: %d", code)
 	}
-	if used["exp-1"] != 1 || used["exp-2"] != 1 || used["old"] != 0 || streams[0].Name != "old" {
-		t.Fatalf("streams=%+v (want newest first, old orphaned)", streams)
+	if code, _ := do("PUT", "/api/dashboards/d", spec, append(w, "If-Match", `"1"`)...); code != 200 {
+		t.Fatalf("update: %d", code)
 	}
-	resp = do("GET", "/api/dashboards", "")
-	var dash []struct{ Streams int }
-	json.NewDecoder(resp.Body).Decode(&dash)
-	resp.Body.Close()
-	if len(dash) != 1 || dash[0].Streams != 2 {
-		t.Fatalf("dashboards=%+v", dash)
+	if code, _ := do("PUT", "/api/dashboards/d", spec, append(w, "If-Match", `"1"`)...); code != 412 {
+		t.Fatalf("stale update: %d", code)
+	}
+	// replace a -> b in every dashboard; that bumps the version
+	if code, res := do("POST", "/api/streams/"+a+"/replace?with="+b, "", w...); code != 200 {
+		t.Fatalf("replace: %d %v", code, res)
+	}
+	_, dr := do("GET", "/api/dashboards/d?k=rkey", "")
+	d := dr.(map[string]any)
+	if d["version"].(float64) != 3 || !strings.Contains(fmt.Sprint(d["spec"]), b) || strings.Contains(fmt.Sprint(d["spec"]), a) {
+		t.Fatalf("after replace: %v", d)
+	}
+	if code, _ := do("POST", "/api/streams/"+a+"/replace?with="+b, "", w...); code != 404 {
+		t.Fatalf("replace of a stream no dashboard shows: %d", code)
+	}
+	if code, _ := do("GET", "/api/rows?k=rkey&streams="+b+","+idle, ""); code != 200 {
+		t.Fatalf("rows: %d", code)
+	}
+	if code, _ := do("GET", "/api/rows?k=rkey&streams=exp-*", ""); code != 400 {
+		t.Fatalf("globs are not ids: %d", code)
+	}
+
+	// a: no dashboard but its push is running; idle: neither (orphan); b: shown
+	_, list := do("GET", "/api/streams?k=rkey", "")
+	got := map[string]string{}
+	for _, x := range list.([]any) {
+		m := x.(map[string]any)
+		got[m["id"].(string)] = fmt.Sprintf("live=%v used=%d", m["live"], len(m["used_by"].([]any)))
+	}
+	want := map[string]string{a: "live=true used=0", b: "live=true used=1", idle: "live=false used=0"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("streams: got %v want %v", got, want)
 	}
 }

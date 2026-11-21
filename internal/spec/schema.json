@@ -24,7 +24,7 @@
           "streams": {
             "type": "array",
             "minItems": 1,
-            "items": {"type": "string", "description": "stream name or glob (* ?)"},
+            "items": {"type": "string", "description": "stream id (from `pipeshare stream create`)"},
             "description": "required for logs, table, images, and charts without inline data; not allowed for markdown"
           },
           "window": {
@@ -33,11 +33,12 @@
           },
           "filter": {"type": "string", "description": "Vega expression over datum; only matching rows reach the panel, e.g. \"isValid(datum.val_loss)\". Applied after window."},
           "text": {"type": "string", "description": "markdown panels only"},
-          "fields": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "stat panels only: fields whose latest value per stream is shown (booleans as check/cross)"},
+          "fields": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "stat panels only: fields whose latest value is shown (booleans as check/cross)"},
+          "by": {"type": "string", "description": "stat panels only: one line per value of this field (e.g. run), latest values each"},
           "field": {"type": "string", "description": "images panels only: row field holding an image/video URL (default \"image\")"},
           "vega": {
             "type": "object",
-            "description": "Vega-Lite spec (chart panels only). With streams: omit top-level \"data\"; rows from all matched streams are injected, each with _stream, _seq, _ts plus the pushed fields. Without streams: give inline \"data\": {\"values\": [...]} or {\"url\": \"/a/...csv\"}."
+            "description": "Vega-Lite spec (chart panels only). With streams: omit top-level \"data\"; rows from all listed streams are injected, each with _stream, _seq, _ts plus the pushed fields. Without streams: give inline \"data\": {\"values\": [...]} or {\"url\": \"/a/...csv\"}."
           }
         }
       }

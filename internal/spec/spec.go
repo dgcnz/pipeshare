@@ -4,7 +4,6 @@ package spec
 import (
 	"encoding/json"
 	"fmt"
-	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -28,8 +27,10 @@ type Panel struct {
 	Vega    json.RawMessage `json:"vega,omitempty"`
 	Text    string          `json:"text,omitempty"`
 	Field   string          `json:"field,omitempty"`
-	// Fields lists the fields a stat panel shows (latest value per stream).
+	// Fields lists the fields a stat panel shows (latest value of each).
 	Fields []string `json:"fields,omitempty"`
+	// By groups a stat panel's rows by this field: one line per value.
+	By string `json:"by,omitempty"`
 	// Filter is a Vega expression over `datum`; only matching rows reach the panel.
 	Filter string `json:"filter,omitempty"`
 }
@@ -45,7 +46,7 @@ var panelKeys = map[string][]string{
 	"logs":     {"type", "id", "title", "streams", "window", "filter"},
 	"table":    {"type", "id", "title", "streams", "window", "filter"},
 	"images":   {"type", "id", "title", "streams", "window", "filter", "field"},
-	"stat":     {"type", "id", "title", "streams", "window", "filter", "fields"},
+	"stat":     {"type", "id", "title", "streams", "window", "filter", "fields", "by"},
 	"markdown": {"type", "id", "title", "text"},
 }
 
@@ -55,7 +56,7 @@ var defaultWindow = map[string]int{"chart": DefaultWindow, "logs": 200, "table":
 
 var (
 	dashboardKeys = []string{"title", "panels", "layout"}
-	allPanelKeys  = []string{"type", "id", "title", "streams", "window", "filter", "vega", "text", "field", "fields"}
+	allPanelKeys  = []string{"type", "id", "title", "streams", "window", "filter", "vega", "text", "field", "fields", "by"}
 )
 
 // ServerFields are added to every row by the server.
@@ -109,8 +110,8 @@ func Parse(raw []byte) (*Dashboard, []Error) {
 			continue
 		}
 		for j, s := range p.Streams {
-			if _, err := path.Match(s, ""); err != nil || s == "" || strings.ContainsAny(s, `[]\`) {
-				errs = append(errs, Error{Path: fmt.Sprintf("%s.streams[%d]", at, j), Msg: fmt.Sprintf("invalid stream pattern %q (only * and ? are supported)", s)})
+			if !validID(s) {
+				errs = append(errs, Error{Path: fmt.Sprintf("%s.streams[%d]", at, j), Msg: fmt.Sprintf("invalid stream id %q (list exact ids from `pipeshare stream create`; no globs)", s)})
 			}
 		}
 		if p.Window < 0 || p.Window > MaxWindow {
@@ -150,7 +151,7 @@ func Parse(raw []byte) (*Dashboard, []Error) {
 			}
 		}
 		if needStreams && len(p.Streams) == 0 {
-			msg := `list of stream names or globs required, e.g. ["exp-*"]`
+			msg := `list of stream ids required, e.g. ["k3f9a2bq"]`
 			if p.Type == "chart" {
 				msg += `; or give the chart inline data: "vega": {"data": {"values": [...]}, ...}`
 			}
@@ -162,6 +163,10 @@ func Parse(raw []byte) (*Dashboard, []Error) {
 }
 
 var idRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)
+
+var streamIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+func validID(s string) bool { return streamIDRe.MatchString(s) && s != "." && s != ".." }
 
 // checkLayout validates panel ids and the CSS grid-template-areas layout.
 func checkLayout(d *Dashboard) []Error {
@@ -231,9 +236,9 @@ func checkLayout(d *Dashboard) []Error {
 	return errs
 }
 
-// Warnings checks the fields referenced by chart panels against the fields
-// observed in matching streams. fieldsFor maps patterns -> stream -> fields.
-func Warnings(d *Dashboard, fieldsFor func(patterns []string) (map[string][]string, error)) ([]string, error) {
+// Warnings reports streams that do not exist (yet) and fields referenced by
+// panels that are not in the data. fieldsFor maps ids -> existing stream -> fields.
+func Warnings(d *Dashboard, fieldsFor func(ids []string) (map[string][]string, error)) ([]string, error) {
 	var warns []string
 	for i, p := range d.Panels {
 		if len(p.Streams) == 0 {
@@ -244,8 +249,16 @@ func Warnings(d *Dashboard, fieldsFor func(patterns []string) (map[string][]stri
 		if err != nil {
 			return nil, err
 		}
+		var absent []string
+		for _, id := range p.Streams {
+			if _, ok := matched[id]; !ok {
+				absent = append(absent, id)
+			}
+		}
+		if len(absent) > 0 {
+			warns = append(warns, fmt.Sprintf("%s: no stream %s (panel shows nothing from it)", at, list(absent)))
+		}
 		if len(matched) == 0 {
-			warns = append(warns, fmt.Sprintf("%s: %s matches no streams yet (panel stays empty until data arrives)", at, strings.Join(p.Streams, ", ")))
 			continue
 		}
 		var used []string
@@ -257,6 +270,9 @@ func Warnings(d *Dashboard, fieldsFor func(patterns []string) (map[string][]stri
 			used = []string{p.Field}
 		case "stat":
 			used = p.Fields
+			if p.By != "" {
+				used = append([]string{p.By}, used...)
+			}
 		default:
 			continue
 		}
@@ -282,7 +298,7 @@ func Warnings(d *Dashboard, fieldsFor func(patterns []string) (map[string][]stri
 			if len(missing) == len(names) {
 				warns = append(warns, fmt.Sprintf("%s: field %q not found in %s%s", at, f, list(missing), didYouMean(f, cands)))
 			} else {
-				warns = append(warns, fmt.Sprintf("%s: field %q missing in %s (%d of %d matched streams have it)",
+				warns = append(warns, fmt.Sprintf("%s: field %q missing in %s (%d of %d streams have it)",
 					at, f, list(missing), len(names)-len(missing), len(names)))
 			}
 		}

@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -18,24 +19,36 @@ func open(t *testing.T) *Store {
 	return s
 }
 
-func push(t *testing.T, s *Store, stream, body, key string) *AppendResult {
-	t.Helper()
+// appendKey appends body as batch key ("producer:n") to stream.
+func appendKey(s *Store, stream, body, key string) (*AppendResult, error) {
 	objs, keys, err := ParseBody([]byte(body))
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
-	var b *Batch
-	if key != "" {
-		var n int64
-		prod, num, _ := strings.Cut(key, ":")
-		fmt.Sscan(num, &n)
-		b = &Batch{Producer: prod, N: n}
-	}
-	res, err := s.Append(stream, objs, keys, b, nil)
+	var n int64
+	prod, num, _ := strings.Cut(key, ":")
+	fmt.Sscan(num, &n)
+	return s.Append(stream, objs, keys, Batch{Producer: prod, N: n}, nil)
+}
+
+// newStream creates a stream and returns a push func that sends successive
+// batches from one producer.
+func newStream(t *testing.T, s *Store) (string, func(body string) *AppendResult) {
+	t.Helper()
+	id, err := s.CreateStream()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return res
+	n := 0
+	return id, func(body string) *AppendResult {
+		t.Helper()
+		res, err := appendKey(s, id, body, fmt.Sprintf("p:%d", n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		n++
+		return res
+	}
 }
 
 func TestParseBodyRejectsWholeBody(t *testing.T) {
@@ -48,17 +61,18 @@ func TestParseBodyRejectsWholeBody(t *testing.T) {
 
 func TestAppendRecentAndFields(t *testing.T) {
 	s := open(t)
-	push(t, s, "a", `{"x":1}`+"\n"+`{"x":2,"y":"b"}`, "")
-	rows, err := s.Recent("a", 10, 0, 0)
+	a, push := newStream(t, s)
+	push(`{"x":1}` + "\n" + `{"x":2,"y":"b"}`)
+	rows, err := s.Recent(a, 10, 0, 0)
 	if err != nil || len(rows) != 2 || rows[1].Seq != 2 {
 		t.Fatalf("rows=%v err=%v", rows, err)
 	}
 	var m map[string]any
 	b, _ := json.Marshal(rows[1])
-	if err := json.Unmarshal(b, &m); err != nil || m["_stream"] != "a" || m["y"] != "b" || m["_seq"].(float64) != 2 {
+	if err := json.Unmarshal(b, &m); err != nil || m["_stream"] != a || m["y"] != "b" || m["_seq"].(float64) != 2 {
 		t.Fatalf("bad row json %s", b)
 	}
-	info, _ := s.Stream("a")
+	info, _ := s.Stream(a)
 	if info.Rows != 2 || len(info.Fields) != 2 {
 		t.Fatalf("info=%+v", info)
 	}
@@ -73,44 +87,66 @@ func TestEmptyObjectRow(t *testing.T) {
 
 func TestIdempotentBatch(t *testing.T) {
 	s := open(t)
-	push(t, s, "a", `{"x":1}`, "p:0")
-	if r := push(t, s, "a", `{"x":1}`, "p:0"); !r.Duplicate {
+	a, _ := newStream(t, s)
+	appendKey(s, a, `{"x":1}`, "p:0")
+	if r, _ := appendKey(s, a, `{"x":1}`, "p:0"); !r.Duplicate {
 		t.Fatal("expected duplicate")
 	}
-	push(t, s, "a", `{"x":2}`, "p:1")
-	// another producer's many batches must not make p's old batch re-applicable
-	for i := 0; i < 300; i++ {
-		push(t, s, "a", `{"x":3}`, fmt.Sprintf("q:%d", i))
-	}
-	if r := push(t, s, "a", `{"x":1}`, "p:0"); !r.Duplicate {
-		t.Fatal("expected duplicate after other producer's batches")
-	}
-	if info, _ := s.Stream("a"); info.Rows != 302 {
+	appendKey(s, a, `{"x":2}`, "p:1")
+	if info, _ := s.Stream(a); info.Rows != 2 {
 		t.Fatalf("rows=%d", info.Rows)
+	}
+}
+
+func TestOneProducerPerStream(t *testing.T) {
+	s := open(t)
+	a, _ := newStream(t, s)
+	if _, err := appendKey(s, "nope", `{"x":1}`, "p:0"); err != ErrNotFound {
+		t.Fatalf("push to unknown stream: %v", err)
+	}
+	if _, err := appendKey(s, a, "", "p:0"); err != nil { // heartbeat claims the stream
+		t.Fatal(err)
+	}
+	if _, err := appendKey(s, a, `{"x":1}`, "q:0"); err != ErrTaken {
+		t.Fatalf("second producer: %v", err)
+	}
+	info, _ := s.Stream(a)
+	if info.Rows != 0 || info.LastSeen == "" || info.LastTS != "" {
+		t.Fatalf("heartbeat: %+v", info)
 	}
 }
 
 func TestRetention(t *testing.T) {
 	s := open(t)
 	s.Retain = 3
+	a, push := newStream(t, s)
 	for i := 0; i < 5; i++ {
-		push(t, s, "a", `{"x":1}`, "")
+		push(`{"x":1}`)
 	}
-	rows, _ := s.Recent("a", 10, 0, 0)
-	info, _ := s.Stream("a")
+	rows, _ := s.Recent(a, 10, 0, 0)
+	info, _ := s.Stream(a)
 	if len(rows) != 3 || rows[0].Seq != 3 || info.Rows != 3 {
 		t.Fatalf("rows=%d first=%d count=%d", len(rows), rows[0].Seq, info.Rows)
 	}
 }
 
-func TestMatch(t *testing.T) {
+func TestDashboardVersions(t *testing.T) {
 	s := open(t)
-	for _, n := range []string{"exp-1", "exp-2", "base"} {
-		push(t, s, n, `{"x":1}`, "")
+	if v, err := s.PutDashboard("d", []byte(`{}`), 0, false); err != nil || v != 1 {
+		t.Fatalf("create: v=%d err=%v", v, err)
 	}
-	got, _ := s.Match([]string{"exp-*"})
-	if len(got) != 2 {
-		t.Fatalf("got %v", got)
+	if _, err := s.PutDashboard("d", []byte(`{}`), 0, false); err != ErrVersionRequired {
+		t.Fatalf("blind overwrite: %v", err)
+	}
+	if v, err := s.PutDashboard("d", []byte(`{}`), 1, false); err != nil || v != 2 {
+		t.Fatalf("update: v=%d err=%v", v, err)
+	}
+	var ve *VersionError
+	if _, err := s.PutDashboard("d", []byte(`{}`), 1, false); !errors.As(err, &ve) || ve.Current != 2 {
+		t.Fatalf("stale update: %v", err)
+	}
+	if _, err := s.PutDashboard("new", []byte(`{}`), 3, false); !errors.As(err, &ve) || ve.Current != 0 {
+		t.Fatalf("update of missing dashboard: %v", err)
 	}
 }
 
@@ -126,10 +162,11 @@ func TestReservedAndLongLines(t *testing.T) {
 
 func TestFixedWidthTimestamps(t *testing.T) {
 	s := open(t)
+	a, push := newStream(t, s)
 	for i := 0; i < 20; i++ {
-		push(t, s, "a", `{"x":1}`, "")
+		push(`{"x":1}`)
 	}
-	rows, _ := s.Recent("a", 100, 0, 0)
+	rows, _ := s.Recent(a, 100, 0, 0)
 	for _, r := range rows {
 		if len(r.TS) != len(tsFormat) {
 			t.Fatalf("variable-width ts %q", r.TS)
@@ -139,8 +176,9 @@ func TestFixedWidthTimestamps(t *testing.T) {
 
 func TestRecentByteBudget(t *testing.T) {
 	s := open(t)
-	push(t, s, "a", `{"x":"0123456789"}`+"\n"+`{"x":"0123456789"}`, "")
-	if _, err := s.Recent("a", 10, 0, 30); err != ErrTooLarge {
+	a, push := newStream(t, s)
+	push(`{"x":"0123456789"}` + "\n" + `{"x":"0123456789"}`)
+	if _, err := s.Recent(a, 10, 0, 30); err != ErrTooLarge {
 		t.Fatalf("want ErrTooLarge, got %v", err)
 	}
 }

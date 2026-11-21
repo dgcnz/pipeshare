@@ -20,11 +20,6 @@ async function api(path, params) {
   return j;
 }
 
-function globRe(p) {
-  const esc = p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
-  return new RegExp(`^${esc}$`);
-}
-
 function el(tag, attrs = {}, ...children) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) e[k] = v;
@@ -72,16 +67,13 @@ class Panel {
     this.spec = spec;
     this.window = spec.window || { chart: 10000, logs: 200, table: 50, images: 12, stat: 1000 }[spec.type];
     this.streams = spec.streams || [];
-    this.res = this.streams.map(globRe);
     this.rows = new Map(); // stream -> rows (oldest first)
     this.pendingAdd = [];
     this.pendingRemove = [];
     this.card = el("section", { className: "card" });
     if (spec.id) this.card.style.gridArea = spec.id;
     const title = spec.title || "";
-    if (title || this.streams.length) {
-      this.card.append(el("h2", {}, title, " ", el("span", { className: "sub" }, this.streams.join(", "))));
-    }
+    if (title) this.card.append(el("h2", {}, title));
     this.body = el("div");
     this.card.append(this.body);
     container.append(this.card);
@@ -96,7 +88,7 @@ class Panel {
     }
   }
 
-  matches(stream) { return this.res.some((r) => r.test(stream)); }
+  matches(stream) { return this.streams.includes(stream); }
 
   lastSeq(stream) {
     const rs = this.rows.get(stream);
@@ -186,10 +178,9 @@ class LogsPanel extends Panel {
     if (!this.pendingAdd.length && !this.pendingRemove.length) return;
     this.pendingAdd = [];
     this.pendingRemove = [];
-    const multi = this.rows.size > 1;
     const rows = this.allRows().sort((a, b) => (a._ts < b._ts ? -1 : a._ts > b._ts ? 1 : a._seq - b._seq)).slice(-this.window);
     const atBottom = this.pre.scrollHeight - this.pre.scrollTop - this.pre.clientHeight < 30;
-    this.pre.textContent = rows.map((r) => (multi ? `[${r._stream}] ` : "") + logText(r)).join("\n");
+    this.pre.textContent = rows.map(logText).join("\n");
     if (atBottom) this.pre.scrollTop = this.pre.scrollHeight;
   }
 }
@@ -205,7 +196,7 @@ class TablePanel extends Panel {
     this.pendingAdd = [];
     this.pendingRemove = [];
     const rows = this.allRows().sort((a, b) => (a._ts > b._ts ? -1 : a._ts < b._ts ? 1 : b._seq - a._seq)).slice(0, this.window);
-    const cols = new Set(this.rows.size > 1 ? ["_stream"] : []);
+    const cols = new Set();
     for (const r of rows) for (const k of Object.keys(r)) if (!k.startsWith("_")) cols.add(k);
     cols.add("_seq");
     cols.add("_ts");
@@ -239,7 +230,6 @@ class ImagesPanel extends Panel {
     if (!this.pendingAdd.length && !this.pendingRemove.length) return;
     this.pendingAdd = [];
     this.pendingRemove = [];
-    const multi = this.rows.size > 1;
     const rows = this.allRows()
       .filter((r) => typeof r[this.field] === "string")
       .sort((a, b) => (a._ts > b._ts ? -1 : a._ts < b._ts ? 1 : b._seq - a._seq))
@@ -253,7 +243,7 @@ class ImagesPanel extends Panel {
       const caption = Object.entries(r)
         .filter(([k, v]) => k !== this.field && !k.startsWith("_") && typeof v !== "object")
         .map(([k, v]) => `${k}=${v}`).join(" ");
-      return el("figure", {}, media, el("figcaption", {}, (multi ? `[${r._stream}] ` : "") + caption));
+      return el("figure", {}, media, el("figcaption", {}, caption));
     });
     this.grid.replaceChildren(...items);
   }
@@ -289,19 +279,26 @@ class StatPanel extends Panel {
     if (!this.pendingAdd.length && !this.pendingRemove.length) return;
     this.pendingAdd = [];
     this.pendingRemove = [];
-    const fields = this.spec.fields;
-    const streams = [...this.rows.keys()].sort();
-    if (streams.length === 1) { // one stream: big tiles
-      const rs = this.rows.get(streams[0]);
+    const { fields, by } = this.spec;
+    const rows = this.allRows().sort((a, b) => (a._ts < b._ts ? -1 : a._ts > b._ts ? 1 : a._seq - b._seq));
+    if (!by) { // big tiles: the latest value of each field
       this.box.replaceChildren(el("div", { className: "stat-tiles" }, ...fields.map((f) =>
-        el("div", { className: "stat-tile" }, el("div", { className: "stat-value" }, fmtStat(this.latest(rs, f))),
+        el("div", { className: "stat-tile" }, el("div", { className: "stat-value" }, fmtStat(this.latest(rows, f))),
           el("div", { className: "stat-label" }, f)))));
       return;
     }
+    // one line per value of `by`, sorted (numbers inside strings compare numerically)
+    const groups = new Map();
+    for (const r of rows) {
+      if (r[by] === undefined) continue;
+      const k = String(r[by]);
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(r);
+    }
     this.box.replaceChildren(el("table", {},
-      el("thead", {}, el("tr", {}, el("th", {}, "run"), ...fields.map((f) => el("th", {}, f)))),
-      el("tbody", {}, ...streams.map((s) => el("tr", {}, el("td", {}, s),
-        ...fields.map((f) => el("td", {}, fmtStat(this.latest(this.rows.get(s), f)))))))));
+      el("thead", {}, el("tr", {}, el("th", {}, by), ...fields.map((f) => el("th", {}, f)))),
+      el("tbody", {}, ...[...groups].sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true })).map(([k, rs]) => el("tr", {}, el("td", {}, k),
+        ...fields.map((f) => el("td", {}, fmtStat(this.latest(rs, f)))))))));
   }
 }
 
@@ -322,10 +319,10 @@ function applySnapshot(panels, results) {
     const j = results[i];
     if (!j) return;
     p.reset(j.rows);
-    if (!j.streams.length && !p.empty) {
-      p.empty = el("div", { className: "empty" }, "No matching streams yet; waiting for data…");
+    if (!j.rows.length && !p.empty) {
+      p.empty = el("div", { className: "empty" }, "No data yet; waiting for rows…");
       p.card.append(p.empty);
-    } else if (j.streams.length && p.empty) {
+    } else if (j.rows.length && p.empty) {
       p.empty.remove();
       p.empty = null;
     }
@@ -437,8 +434,8 @@ function ago(ts) {
   return `${Math.floor(sec / 86400)}d ago`;
 }
 
-// Index: dashboards, then streams in use, then orphaned streams (used by no
-// dashboard), each newest activity first, so cleanup is two obvious steps.
+// Index: dashboards, then streams in use, then orphaned streams (no dashboard
+// shows them and no push feeds them), each newest activity first.
 async function index() {
   $("#title").textContent = "";
   const [streams, dashboards] = await Promise.all([api("/api/streams"), api("/api/dashboards")]);
@@ -446,17 +443,19 @@ async function index() {
   const main = $("#main");
   const section = (title, items, empty) => main.append(el("section", { className: "card" }, el("h2", {}, title),
     items.length ? el("ul", { className: "index" }, ...items) : el("div", { className: "empty" }, empty)));
-  const streamItem = (s) => el("li", {}, link(`/s/${s.name}`, s.name),
-    el("span", { className: "meta" }, `${s.rows} rows · updated ${ago(s.last_ts)} · ${s.fields.join(", ")}`));
+  const streamItem = (s) => el("li", {}, link(`/s/${s.id}`, s.id),
+    el("span", { className: "meta" }, [`${s.rows} rows`, `last row ${ago(s.last_ts)}`, s.live && "push running",
+      s.used_by.length && `in ${s.used_by.join(", ")}`, s.fields.join(", ")].filter(Boolean).join(" · ")));
   section("Dashboards", dashboards.map((d) => el("li", {}, link(`/d/${d.name}`, d.name),
-    el("span", { className: "meta" }, `${d.streams} streams · updated ${ago(d.last_ts)}`))),
-    "none yet: pipeshare apply <name> -f spec.json");
-  section("Streams", streams.filter((s) => s.used_by.length).map(streamItem), "none in use by a dashboard");
-  const orphans = streams.filter((s) => !s.used_by.length);
+    el("span", { className: "meta" }, `${d.streams} streams · last row ${ago(d.last_ts)}`))),
+    "none yet: pipeshare dash apply <name> -f spec.json");
+  const orphan = (s) => !s.used_by.length && !s.live;
+  section("Streams", streams.filter((s) => !orphan(s)).map(streamItem), "none in use");
+  const orphans = streams.filter(orphan);
   section(`Orphaned streams (${orphans.length})`, orphans.map(streamItem),
-    "none: every stream is used by a dashboard");
+    "none: every stream is shown by a dashboard or fed by a running push");
   if (orphans.length) {
-    main.lastChild.append(el("div", { className: "meta-note" }, "Used by no dashboard. Clean up with: pipeshare rm --orphans"));
+    main.lastChild.append(el("div", { className: "meta-note" }, "No dashboard, no running push. Clean up with: pipeshare stream rm --orphans"));
   }
   setStatus("", "");
 }

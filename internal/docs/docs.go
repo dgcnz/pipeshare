@@ -5,21 +5,24 @@ package docs
 const Help = `pipeshare: pipe JSONL to a live, shareable dashboard.
 
 Usage:
-  cmd | pipeshare push [<stream>] [--tee]   append stdin (one JSON object per line)
-  pipeshare apply <name> -f spec.json       create/replace a dashboard [--dry-run]
-  pipeshare get <stream|dashboard> [-n N]   fields + last N rows, or a dashboard spec
-  pipeshare ls                              dashboards, streams, orphaned streams
-  pipeshare rm <name|glob>... [--orphans]   delete (--dry-run to preview)
-  pipeshare upload <file>...                upload images/videos/CSV, prints paths
-  pipeshare serve [--addr A] [--data DIR]   run the server
-  pipeshare docs                            full manual with spec examples
-  pipeshare schema                          JSON Schema of dashboard specs
+  pipeshare stream create                  create a stream, print its id
+  cmd | pipeshare stream push <id>         send stdin (one JSON object per line) [--tee]
+  pipeshare stream get <id> [-n N]         fields + last N rows
+  pipeshare stream replace <old> <new>     show <new> instead of <old> in all dashboards
+  pipeshare stream rm <id>... | --orphans  delete streams (--dry-run to preview)
+  pipeshare dash get <name> > d.json       print a dashboard spec (with _version)
+  pipeshare dash apply <name> -f d.json    create/update a dashboard [--dry-run]
+  pipeshare dash rm <name>...              delete dashboards
+  pipeshare ls                             dashboards, streams, orphaned streams
+  pipeshare upload <file>...               upload images/videos/CSV, prints paths
+  pipeshare serve [--addr A] [--data DIR]  run the server
+  pipeshare docs                           full manual with spec examples
+  pipeshare schema                         JSON Schema of dashboard specs
 
-Examples:
-  python train.py | pipeshare push exp-42 --tee
-  tail -F train.log | python parse.py | pipeshare push exp-42
-  pipeshare get exp-42
-  pipeshare apply losses -f losses.json
+Example:
+  id=$(pipeshare stream create)
+  tail -n+1 -F train.log | python parse.py | pipeshare stream push $id &
+  pipeshare dash apply losses -f losses.json     # panels list "streams": ["<id>"]
 
 Global flags: --json (machine-readable output)
 Setup: none on the machine running ` + "`pipeshare serve`" + ` (it writes ~/.config/pipeshare/server.json);
@@ -29,61 +32,65 @@ elsewhere set PIPESHARE_URL and PIPESHARE_TOKEN.
 // Manual is printed by `pipeshare docs` and served at /llms.txt. Keep under ~2k tokens.
 const Manual = `# pipeshare
 
-Pipe JSONL into named streams; describe dashboards declaratively; get a stable live URL.
+Pipe JSONL into streams; describe dashboards declaratively; get a stable live URL.
+Dashboards are live views of work in progress, not a record: keep results in your logs.
 
-## Pushing data
+## Streams
+A stream has a generated id and is filled by exactly one push:
+
+  id=$(pipeshare stream create)
+  tail -n+1 -F train.log | python parse.py | pipeshare stream push $id
+
 Input is one JSON object per line. Non-JSON lines, lines over 1 MiB and fields starting
-with _ are rejected (the CLI skips them with a warning). If your logs aren't JSON, write a small script that converts them:
+with _ are rejected (the CLI skips them with a warning). If your logs aren't JSON, write a
+small script that converts them. pipeshare never blocks the producer: if the server is
+unreachable it buffers, retries, and drops the oldest lines when full. --tee copies stdin
+to stdout. Every row gets server fields: _stream (id), _seq (counter), _ts (ingest time).
+` + "`pipeshare stream get <id>`" + ` shows a stream's fields and recent rows.
 
-  tail -F train.log | python parse.py | pipeshare push exp-42
+Put the facts in the rows: emit the run's config (lr, depth, dataset, ...) in every row,
+so charts can use whatever the plot is about. Stream ids carry no meaning.
 
-Pushing to a new name creates the stream. One process feeding many streams (e.g. a
-collector for many runs): omit the stream name and give each row a "_stream" field:
+Restarting a feed (crash, reboot): push to a NEW stream, replaying the source from the
+start (tail -n+1), then switch the dashboards over. A second push to a used stream fails,
+so two feeds never mix their rows into one view.
 
-  collector.py | pipeshare push          # {"_stream": "run-S01", "epoch": 3, ...}
+  new=$(pipeshare stream create)
+  tail -n+1 -F train.log | python parse.py | pipeshare stream push $new &
+  pipeshare stream replace $old $new && pipeshare stream rm $old
 
-Use one stream per run/entity: globs (run-*), stat panels and pages work per stream. pipeshare never blocks the producer: if the
-server is unreachable it buffers, retries, and drops the oldest lines when full.
---tee copies stdin to stdout. Streams keep their newest 1,000,000 rows by default.
+A poller (e.g. of W&B) is one long-running process writing to one push; keep its state in
+memory, so a restart replays everything into a new stream:
 
-Every row gets server fields: _stream (name), _seq (per-stream counter), _ts (ingest time).
-Use ` + "`pipeshare get <stream>`" + ` to see a stream's fields and recent rows.
+  python poll.py | pipeshare stream push $id     # loop: fetch, print new rows, sleep
 
 ## Dashboards
-A dashboard is JSON with a list of panels. Each panel selects streams by name or glob
-(* and ? only).
-Chart panels contain a plain Vega-Lite spec WITHOUT "data": rows from all matched streams
-are injected as one dataset. Color by _stream to compare streams.
-
-Compare the loss of all runs, plus a log tail of one run:
+A dashboard is JSON with a list of panels; each panel lists the stream ids it shows.
+Chart panels contain a plain Vega-Lite spec WITHOUT "data": rows from the listed streams
+are injected as one dataset. The legend is part of the story: encode only the variable
+the plot is about, titled for the reader (never the stream id).
 
   {
-    "title": "Loss comparison",
+    "title": "Does depth matter?",
     "panels": [
-      {"type": "chart", "streams": ["exp-*"],
+      {"type": "chart", "streams": ["k3f9a2bq", "p81cd0xa", "m2x7c4ra"],
        "vega": {"mark": "line",
                 "encoding": {"x": {"field": "step", "type": "quantitative"},
                              "y": {"field": "loss", "type": "quantitative"},
-                             "color": {"field": "_stream"}}}},
-      {"type": "logs", "streams": ["exp-42"]}
+                             "color": {"field": "depth", "type": "ordinal",
+                                       "title": "predictor depth"}}}},
+      {"type": "markdown", "text": "Deeper predictors converge faster; lr and wd barely matter."},
+      {"type": "logs", "streams": ["k3f9a2bq"]}
     ]
   }
-
-Several metrics side by side (standard Vega-Lite repeat):
-
-  {"type": "chart", "streams": ["exp-*"],
-   "vega": {"repeat": ["loss", "accuracy"], "columns": 2,
-            "spec": {"mark": "line", "width": 300,
-                     "encoding": {"x": {"field": "step", "type": "quantitative"},
-                                  "y": {"field": {"repeat": "repeat"}, "type": "quantitative"},
-                                  "color": {"field": "_stream"}}}}}
 
 Panel types and keys (title, id and window are optional everywhere; filter on all but markdown):
   chart     streams, vega        Vega-Lite; window = recent rows per stream (10000, max 100000)
   logs      streams              shows "line"/"msg"/"message", else the row (200)
   table     streams              newest rows first (50)
   images    streams, field       image/video grid from a URL field, default "image" (12)
-  stat      streams, fields      latest value of each field per stream; booleans as ✓/✗ (1000)
+  stat      streams, fields, by  latest value of each field; booleans as ✓/✗; with "by",
+                                 one line per value of that field (1000)
   markdown  text                 notes, conclusions, links (no streams)
 
 Static chart with inline data (no streams), e.g. final results or a baseline:
@@ -97,29 +104,24 @@ Static chart with inline data (no streams), e.g. final results or a baseline:
 With streams, layers may still carry their own inline data (e.g. a reference line).
 
 ## Mixed rows and filters
-One stream often mixes row shapes (step rows with loss, eval rows with val_loss, log
-lines with msg). Missing fields are fine; select rows with "filter", a Vega expression
-over datum (same language as Vega-Lite filter transforms). It applies after window,
-so raise window when the matching rows are sparse.
+One stream often mixes row shapes (train rows with loss, eval rows with val_loss, status
+rows). Missing fields are fine; select rows with "filter", a Vega expression over datum.
+It applies after window, so raise window when the matching rows are sparse.
 
-  {"type": "chart", "streams": ["exp-*"], "filter": "isValid(datum.val_loss)", "vega": {...}}
-  {"type": "logs", "streams": ["exp-*"], "filter": "isValid(datum.level)", "window": 5000}
+  {"type": "chart", "streams": [...], "filter": "isValid(datum.val_loss)", "vega": {...}}
 
-Status at a glance: compute conditions in your script and push them as fields; a stat
-panel shows the latest value of each field per stream (rows lacking a field are skipped):
+Status at a glance: compute conditions in your script and push them as fields:
 
-  tail -F train.log | python parse.py | python add_converged.py | pipeshare push exp-42
-  {"type": "stat", "streams": ["exp-*"], "fields": ["converged", "loss", "step"]}
-  {"type": "stat", "streams": ["exp-*"], "filter": "datum.kind == 'eval'", "fields": ["epoch", "auroc"]}
+  {"type": "stat", "streams": [...], "by": "run", "fields": ["converged", "loss", "step"]}
 
 Latest value per run as a chart (standard Vega-Lite argmax):
 
-  {"type": "chart", "streams": ["exp-*"], "filter": "isValid(datum.val_loss)",
+  {"type": "chart", "streams": [...], "filter": "isValid(datum.val_loss)",
    "vega": {"transform": [{"aggregate": [{"op": "argmax", "field": "step", "as": "last"}],
-                           "groupby": ["_stream"]},
+                           "groupby": ["run"]},
                           {"calculate": "datum.last.val_loss", "as": "final_val_loss"}],
             "mark": "bar",
-            "encoding": {"y": {"field": "_stream", "type": "nominal", "title": "run"},
+            "encoding": {"y": {"field": "run", "type": "nominal"},
                          "x": {"field": "final_val_loss", "type": "quantitative"}}}}
 
 ## Layout
@@ -129,52 +131,46 @@ id makes that ONE panel span those cells (it must form a rectangle); every panel
 "id" and must be placed. Narrow screens stack panels in order.
 
   {"layout": ["notes loss loss",
-              "logs  loss loss"],
-   "panels": [{"id": "notes", "type": "markdown", "text": "..."},
-              {"id": "loss", "type": "chart", "streams": ["exp-*"], "vega": {...}},
-              {"id": "logs", "type": "logs", "streams": ["exp-42"]}]}
-
-Here notes and logs are 1/3 wide; loss is 2/3 wide and spans both rows.
+              "logs  loss loss"], "panels": [{"id": "notes", ...}, {"id": "loss", ...}, ...]}
 
 Charts without "width" fill their panel; height is Vega-Lite's ("height", default 300).
 
-## Files: images, videos, CSV
-  pipeshare upload sample.png        # prints a path like /a/3f2c....png
+## Creating and editing
+  pipeshare dash apply losses -f d.json --dry-run    # validate only
+  pipeshare dash apply losses -f d.json              # prints the URL
 
-Put the path in a row field and show it with an images panel:
+To change an existing dashboard, edit what is there, never a stale copy:
 
-  img=$(pipeshare upload samples/step_500.png)
-  jq -nc --arg img "$img" '{step: 500, image: $img}' | pipeshare push samples
-  {"type": "images", "streams": ["samples"]}
+  pipeshare dash get losses > d.json                 # includes "_version"
+  pipeshare dash apply losses -f d.json
 
-Uploaded CSV/JSON can feed a chart: "data": {"url": "/a/....csv"}. Paths also work in
-markdown (![](/a/....png)) and Vega-Lite image marks. Allowed: png jpg gif webp svg
-mp4 webm csv json txt, up to 95 MiB.
-
-  pipeshare apply losses -f losses.json --dry-run   # validate only
-  pipeshare apply losses -f losses.json             # prints the URL
-
-apply is idempotent (same name = same URL). Structural problems are errors; fields not
-(yet) present in the data are warnings, since dashboards may be created before data.
+If someone changed it after your get, apply fails: get it again and redo your edit.
+Structural problems are errors; streams or fields without data yet are warnings.
 Full schema: ` + "`pipeshare schema`" + `.
 
-## Cleanup
-Dashboards are temporary views, not a record (keep results in your logs/trackers). When done:
-delete the dashboard, then the streams no dashboard uses any more:
+## Files: images, videos, CSV
+  img=$(pipeshare upload samples/step_500.png)        # prints a path like /a/3f2c....png
+  jq -nc --arg img "$img" '{step: 500, image: $img}'  # a row for an images panel
 
-  pipeshare rm my-dash
-  pipeshare rm --orphans --dry-run       # then without --dry-run
+Uploaded CSV/JSON can feed a chart: "data": {"url": "/a/....csv"}. Paths also work in
+markdown (![](/a/....png)). Allowed: png jpg gif webp svg mp4 webm csv json txt, ≤ 95 MiB.
+
+## Cleanup
+When done, delete the dashboard, then the orphaned streams (no dashboard shows them and
+no running push feeds them):
+
+  pipeshare dash rm my-dash
+  pipeshare stream rm --orphans --dry-run       # then without --dry-run
 
 ## Output
-Commands print one line by default, e.g. "ok losses http://host/d/losses". Add --json for
-machine-readable output. Exit codes: 0 ok, 1 usage/validation error, 2 server unreachable.
+Commands print one line by default; add --json for machine-readable output.
+Exit codes: 0 ok, 1 usage/validation error, 2 server unreachable.
 
 ## Server
   pipeshare serve                        # localhost:8080, data in ~/.local/share/pipeshare
-  pipeshare serve --addr 0.0.0.0:8080    # reachable from other machines (e.g. compute nodes)
 
 Auth is always on. serve writes the URL and write token to ~/.config/pipeshare/server.json
-(readable only by you), which the CLI reads automatically, also on machines that share your
-home directory. Elsewhere set PIPESHARE_URL and PIPESHARE_TOKEN. Page URLs printed by the
-CLI include a read key (?k=...), so they can be shared read-only.
+(readable only by you), which the CLI reads automatically. Elsewhere set PIPESHARE_URL and
+PIPESHARE_TOKEN. Page URLs printed by the CLI include a read key (?k=...), so they can be
+shared read-only.
 `
