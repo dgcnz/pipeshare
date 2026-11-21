@@ -173,4 +173,10 @@ Auth is always on. serve writes the URL and write token to ~/.config/pipeshare/s
 (readable only by you), which the CLI reads automatically. Elsewhere set PIPESHARE_URL and
 PIPESHARE_TOKEN. Page URLs printed by the CLI include a read key (?k=...), so they can be
 shared read-only.
+
+## Feedback
+If pipeshare gets in your way (a bug, a workaround you had to write, a missing feature), don't
+just work around it; report it with what you ran and what happened:
+
+  gh issue create -R dgcnz/pipeshare --label agent-feedback --title "..." --body "..."
 `

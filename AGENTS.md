@@ -42,3 +42,5 @@ This codebase is yours, you decide what gets refactored etc. I only will provide
 
 - Design decisions, API, spec format and milestones live in `docs/DESIGN.md`; deployment (VPS + Cloudflare Tunnel, cluster usage) in `docs/DEPLOY.md`. Read it before making changes and update it when a decision changes.
 - Build: `go build ./cmd/pipeshare`. Test: `go test ./...`.
+- Work is tracked in GitHub issues (`gh issue list`); agents using pipeshare elsewhere report
+  problems there with the `agent-feedback` label. Reference the issue in commits that fix it.
