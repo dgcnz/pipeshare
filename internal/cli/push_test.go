@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"pipeshare/internal/server"
 	"pipeshare/internal/store"
@@ -80,6 +81,25 @@ func TestPushBatchesByBytes(t *testing.T) {
 	}
 	if maxBody > batchBytes+store.MaxLine {
 		t.Fatalf("request of %d bytes exceeds batch cap", maxBody)
+	}
+}
+
+func TestPushDrainsBacklogWithoutPausing(t *testing.T) {
+	c, st := testServer(t, nil)
+	// 200 lines of ~400 KB: ~20 byte-capped batches, all queued when input ends.
+	// Pausing 500 ms between them would exceed the 10 s drain deadline.
+	var in bytes.Buffer
+	for i := 0; i < 200; i++ {
+		fmt.Fprintf(&in, `{"i":%d,"blob":"%s"}`+"\n", i, strings.Repeat("x", 400_000))
+	}
+	id := create(t, c)
+	start := time.Now()
+	sum := runPusher(c, id, in.String())
+	if sum.Error != "" || sum.Sent != 200 || rows(t, st, id) != 200 {
+		t.Fatalf("sum=%+v", sum)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("took %v", d)
 	}
 }
 

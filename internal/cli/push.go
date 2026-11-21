@@ -185,6 +185,12 @@ func (p *pusher) add(line []byte) {
 	}
 }
 
+func (p *pusher) queued() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.buf)
+}
+
 func (p *pusher) signal() {
 	select {
 	case p.wake <- struct{}{}:
@@ -241,7 +247,10 @@ func (p *pusher) send() pushSummary {
 			}
 			break
 		}
-		if len(batch) < batchLines {
+		// Wait for more input only when nothing is queued. (Waiting after every
+		// short batch made a big backlog drain at 2 batches/s, so pushes gave up
+		// at the drain deadline with rows still queued.)
+		if p.queued() == 0 {
 			select {
 			case <-tick.C:
 			case <-p.wake:
