@@ -159,7 +159,10 @@ Single-view charts without `width` fill their panel; height is Vega-Lite's (`hei
   `vega.data` present together with streams, invalid stream id (including globs).
 - *Warnings* (accept): a listed stream that does not exist (yet); an encoded field missing from
   the streams, with did-you-mean against observed fields ("`los` not found in k3f9a2bq; did you
-  mean `loss`?").
+  mean `loss`?"); a chart design that misleads whatever the data, from a few of
+  [Draco](https://github.com/cmudig/draco2)'s hard rules decidable from the spec alone
+  (`bar_area_without_zero`, `area_bar_with_log`, `line_area_with_discrete`,
+  `stack_without_summative_agg`), each naming the rule and the fix.
 
 **Editing** (optimistic concurrency, like git): `dash get` prints the spec with `"_version"`;
 `dash apply` sends it back as `If-Match`. Replacing an existing dashboard without a version is
@@ -371,5 +374,16 @@ Known gaps:
     every poll re-sent one run's epochs (hundreds of duplicates per epoch) and charts drew both runs
     as one zigzag line. With incremental appends this was invisible; a full replay into a new
     stream, compared against the old one, made it obvious. Principle 1 in practice.
+- Chart lint (#8). An agent's bar chart with `y.scale.domain: [40, 100]` drew its bars below the
+  axis (Vega-Lite doesn't clip marks to a fixed domain) and exaggerated differences; neither the
+  Vega-Lite compiler nor the schema says anything about it. Draco (UW 2018, CMU 2023) has the rule
+  (`bar_area_without_zero`) but is Python + Clingo, has no Vega-Lite input and can't express
+  `xOffset`, filters or domains, so we port rules, not the tool. Only hard rules that are
+  decidable from the spec and objectively misleading: most of its 59 are solver bookkeeping,
+  already enforced by Vega-Lite, or opinions (`no_stack_with_bar_area_discrete_color` would flag
+  grouped bars); its 151 soft rules rank candidate charts and aren't errors. Warnings, not errors,
+  named after the Draco rule. Data-dependent rules (log over non-positive values) wait for
+  evidence; seeing the rendered chart stays #3. Rejected: silently adding `clip: true`, which
+  hides the problem and diverges from plain Vega-Lite.
 - Rejected: agent-written parser plugins against a protobuf schema (new API to learn, heavy client
   deps, Python-only). `parse.py | pipeshare push` covers it; type-change warnings may come later.

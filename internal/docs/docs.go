@@ -134,6 +134,9 @@ id makes that ONE panel span those cells (it must form a rectangle); every panel
               "logs  loss loss"], "panels": [{"id": "notes", ...}, {"id": "loss", ...}, ...]}
 
 Charts without "width" fill their panel; height is Vega-Lite's ("height", default 300).
+Bars and areas measure from 0: to zoom into a value range (scale.domain, zero: false), use
+mark "point" or "line". Vega-Lite does not crop marks to a fixed domain, so bars would spill
+past the axis; apply warns about this and a few other misleading designs (Draco's hard rules).
 
 ## Creating and editing
   pipeshare dash apply losses -f d.json --dry-run    # validate only
@@ -145,7 +148,8 @@ To change an existing dashboard, edit what is there, never a stale copy:
   pipeshare dash apply losses -f d.json
 
 If someone changed it after your get, apply fails: get it again and redo your edit.
-Structural problems are errors; streams or fields without data yet are warnings.
+Structural problems are errors; streams or fields without data yet, and misleading chart
+designs, are warnings: the spec is applied, read them and fix what they name.
 Full schema: ` + "`pipeshare schema`" + `.
 
 ## Files: images, videos, CSV

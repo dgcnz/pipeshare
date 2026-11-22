@@ -236,15 +236,19 @@ func checkLayout(d *Dashboard) []Error {
 	return errs
 }
 
-// Warnings reports streams that do not exist (yet) and fields referenced by
-// panels that are not in the data. fieldsFor maps ids -> existing stream -> fields.
+// Warnings reports misleading chart designs (Lint), streams that do not
+// exist (yet) and fields referenced by panels that are not in the data.
+// fieldsFor maps ids -> existing stream -> fields.
 func Warnings(d *Dashboard, fieldsFor func(ids []string) (map[string][]string, error)) ([]string, error) {
 	var warns []string
 	for i, p := range d.Panels {
+		at := fmt.Sprintf("panels[%d]", i)
+		if p.Type == "chart" {
+			warns = append(warns, Lint(at+".vega", p.Vega)...)
+		}
 		if len(p.Streams) == 0 {
 			continue
 		}
-		at := fmt.Sprintf("panels[%d]", i)
 		matched, err := fieldsFor(p.Streams)
 		if err != nil {
 			return nil, err
