@@ -7,10 +7,12 @@ The core idea is to combine the Unix philosophy of composable pipes with the int
 For example:
 
 ```bash
-tail -F train.log | pipeshare push experiment-42
+id=$(pipeshare stream create)
+tail -n+1 -F train.log | pipeshare stream push $id
+pipeshare dash apply experiment-42 -f dash.json   # panels list "streams": ["<id>"]
 ```
 
-This publishes a live data stream to a persistent, shareable browser URL. Coding agents such as Codex and Claude Code should be able to create and modify dashboards with minimal effort.
+This publishes a live data stream and a dashboard of it at a persistent, shareable browser URL. Coding agents such as Codex and Claude Code should be able to create and modify dashboards with minimal effort.
 
 ## Core principles
 
@@ -40,7 +42,10 @@ This codebase is yours, you decide what gets refactored etc. I only will provide
 
 ## Working notes for agents
 
-- Design decisions, API, spec format and milestones live in `docs/DESIGN.md`; deployment (VPS + Cloudflare Tunnel, cluster usage) in `docs/DEPLOY.md`. Read it before making changes and update it when a decision changes.
+- Design decisions, API, spec format and milestones live in `docs/DESIGN.md`; the reasoning behind
+  the core workflow, and what would make us revisit it, in `docs/DESIGN_QA.md`; deployment (VPS +
+  Cloudflare Tunnel, cluster usage) in `docs/DEPLOY.md`. Read them before making changes and update
+  them when a decision changes.
 - Build: `go build ./cmd/pipeshare`. Test: `go test ./...`.
 - Work is tracked in GitHub issues (`gh issue list`); agents using pipeshare elsewhere report
   problems there with the `agent-feedback` label. Reference the issue in commits that fix it.
