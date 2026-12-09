@@ -406,11 +406,13 @@ func runApply(c *client, name, file string, dry, asJSON bool) int {
 
 type streamResp struct {
 	Stream struct {
-		ID      string   `json:"id"`
-		Rows    int64    `json:"rows"`
-		LastSeq int64    `json:"last_seq"`
-		LastTS  string   `json:"last_ts"`
-		Fields  []string `json:"fields"`
+		ID       string   `json:"id"`
+		Rows     int64    `json:"rows"`
+		LastSeq  int64    `json:"last_seq"`
+		LastTS   string   `json:"last_ts"`
+		LastSeen string   `json:"last_seen"`
+		Push     string   `json:"push"`
+		Fields   []string `json:"fields"`
 	} `json:"stream"`
 	Rows []json.RawMessage `json:"rows"`
 	URL  string            `json:"url"`
@@ -426,7 +428,7 @@ func runStreamGet(c *client, id string, n int, asJSON bool) int {
 		printJSON(s)
 		return exitOK
 	}
-	fmt.Printf("stream %s: %d rows, last %s %s\n", id, s.Stream.Rows, ago(s.Stream.LastTS), s.URL)
+	fmt.Printf("stream %s: %d rows, last row %s, %s %s\n", id, s.Stream.Rows, ago(s.Stream.LastTS), pushText(s.Stream.Push, s.Stream.LastSeen), s.URL)
 	fmt.Printf("fields: %s (server adds _seq, _ts, _stream)\n", strings.Join(s.Stream.Fields, ", "))
 	for _, r := range s.Rows {
 		// _stream is the same on every row here; drop it to save tokens.

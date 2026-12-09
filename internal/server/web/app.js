@@ -71,7 +71,6 @@ class Panel {
     this.pendingAdd = [];
     this.pendingRemove = [];
     this.card = el("section", { className: "card" });
-    if (spec.id) this.card.style.gridArea = spec.id;
     const title = spec.title || "";
     if (title) this.card.append(el("h2", {}, title));
     this.body = el("div");
@@ -341,6 +340,9 @@ async function render(spec) {
     main.style.gridTemplateColumns = `repeat(${rows[0].length}, minmax(0, 1fr))`;
   }
   const panels = spec.panels.map((ps) => new (PANELS[ps.type])(ps, main));
+  // Grid areas only with a layout: without one, named areas that don't exist
+  // would stack every panel with an id into the same cell.
+  if (spec.layout && spec.layout.length) panels.forEach((p) => { p.card.style.gridArea = p.spec.id; });
   await Promise.all(panels.map((p) => p.init()));
 
   let dirty = false;
@@ -397,6 +399,37 @@ async function render(spec) {
     dirty = true;
   };
   es.onerror = () => setStatus("reconnecting…", "down");
+
+  const feeds = async () => {
+    try { showFeeds(panels, await api("/api/streams")); } catch { /* next poll retries */ }
+  };
+  feeds();
+  setInterval(feeds, 60000);
+}
+
+// showFeeds notes on each panel whose feeds are no longer running whether
+// they ended (input finished) or stopped unexpectedly (push went silent), so a
+// finished or dead dashboard doesn't look like a live one.
+function showFeeds(panels, streams) {
+  const byId = new Map(streams.map((s) => [s.id, s]));
+  for (const p of panels) {
+    const ss = p.streams.map((id) => byId.get(id)).filter(Boolean);
+    const n = (state) => ss.filter((s) => s.push === state).length;
+    const last = ss.map((s) => s.last_ts).filter(Boolean).sort().pop();
+    let text = "", cls = "feed-note";
+    if (n("lost") && n("running")) {
+      text = `${n("lost")} of ${ss.length} feeds stopped unexpectedly`;
+      cls += " bad";
+    } else if (ss.length && !n("running") && n("never") < ss.length) {
+      text = n("lost") ? `feed stopped unexpectedly · last row ${ago(last)}` : `feed finished · last row ${ago(last)}`;
+      if (n("lost")) cls += " bad";
+    }
+    if (!text) { p.feed?.remove(); p.feed = null; continue; }
+    if (!p.feed) p.card.append((p.feed = el("div")));
+    p.feed.className = cls;
+    p.feed.textContent = text;
+    p.feed.title = "From the push heartbeat: \"finished\" means the pushed command's output ended; \"stopped unexpectedly\" means the push went silent (killed, crashed or failing).";
+  }
 }
 
 // Automatic view for /s/<stream>: numeric fields as charts, plus logs and table.
@@ -444,10 +477,10 @@ async function index() {
   const section = (title, items, empty) => main.append(el("section", { className: "card" }, el("h2", {}, title),
     items.length ? el("ul", { className: "index" }, ...items) : el("div", { className: "empty" }, empty)));
   const streamItem = (s) => el("li", {}, link(`/s/${s.id}`, s.id),
-    el("span", { className: "meta" }, [`${s.rows} rows`, `last row ${ago(s.last_ts)}`, s.live && "push running",
+    el("span", { className: "meta" }, [`${s.rows} rows`, `last row ${ago(s.last_ts)}`, { running: "push running", lost: "push lost", ended: "push ended" }[s.push],
       s.used_by.length && `in ${s.used_by.join(", ")}`, s.fields.join(", ")].filter(Boolean).join(" · ")));
   section("Dashboards", dashboards.map((d) => el("li", {}, link(`/d/${d.name}`, d.name),
-    el("span", { className: "meta" }, `${d.streams} streams · last row ${ago(d.last_ts)}`))),
+    el("span", { className: "meta" }, `${d.streams} streams · ${d.running} pushing · last row ${ago(d.last_ts)}`))),
     "none yet: pipeshare dash apply <name> -f spec.json");
   const orphan = (s) => !s.used_by.length && !s.live;
   section("Streams", streams.filter((s) => !orphan(s)).map(streamItem), "none in use");

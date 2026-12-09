@@ -144,7 +144,7 @@ func TestPushAuthFailureIsFatal(t *testing.T) {
 	id := create(t, c)
 	c.token = "wrong"
 	sum := runPusher(c, id, "{\"a\":1}\n")
-	if !strings.Contains(sum.Error, "unauthorized") || sum.Unsent != 1 {
+	if !strings.Contains(sum.Error, "unauthorized") || !sum.Refused || sum.Sent != 0 {
 		t.Fatalf("sum=%+v", sum)
 	}
 }
@@ -154,7 +154,7 @@ func TestSecondPushFails(t *testing.T) {
 	id := create(t, c)
 	runPusher(c, id, `{"a":1}`+"\n")
 	sum := runPusher(c, id, `{"a":2}`+"\n")
-	if !strings.Contains(sum.Error, "already has a producer") || rows(t, st, id) != 1 {
+	if !strings.Contains(sum.Error, "already has a producer") || !sum.Refused || rows(t, st, id) != 1 {
 		t.Fatalf("sum=%+v", sum)
 	}
 	if sum := runPusher(c, "nosuchid", `{"a":1}`+"\n"); !strings.Contains(sum.Error, "not found") {

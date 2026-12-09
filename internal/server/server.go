@@ -228,9 +228,21 @@ func (s *Server) urlPath(p string) string {
 // heartbeat) to count as running. The CLI sends a heartbeat every minute.
 const liveFor = 3 * time.Minute
 
-func live(si store.StreamInfo) bool {
+// pushState says what feeds a stream: "never" (no push yet), "running",
+// "ended" (its push said stdin ended) or "lost" (its push went silent without
+// saying so: killed, crashed, or it stopped sending after an error).
+func pushState(si store.StreamInfo) string {
+	switch {
+	case !si.Claimed:
+		return "never"
+	case si.Ended:
+		return "ended"
+	}
 	t, err := time.Parse("2006-01-02T15:04:05.000000Z", si.LastSeen)
-	return err == nil && time.Since(t) < liveFor
+	if err == nil && time.Since(t) < liveFor {
+		return "running"
+	}
+	return "lost"
 }
 
 func (s *Server) createStream(w http.ResponseWriter, r *http.Request) {
@@ -355,7 +367,7 @@ func (s *Server) listStreams(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		out[i] = map[string]any{"id": si.ID, "rows": si.Rows, "last_seq": si.LastSeq, "last_ts": si.LastTS,
-			"created_at": si.CreatedAt, "live": live(si), "fields": si.Fields, "used_by": usedBy, "url": s.urlPath("/s/" + si.ID)}
+			"created_at": si.CreatedAt, "live": pushState(si) == "running", "push": pushState(si), "last_seen": si.LastSeen, "fields": si.Fields, "used_by": usedBy, "url": s.urlPath("/s/" + si.ID)}
 	}
 	writeJSON(w, 200, out)
 }
@@ -379,6 +391,7 @@ func (s *Server) getStream(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error(), "")
 		return
 	}
+	info.Push = pushState(*info)
 	writeJSON(w, 200, map[string]any{"stream": info, "rows": nonNil(rows), "url": s.urlPath("/s/" + name)})
 }
 
@@ -469,7 +482,11 @@ func (s *Server) putDashboard(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, apiError{Error: "invalid dashboard spec", Errors: msgs, Hint: "`pipeshare docs` has examples; `pipeshare schema` has the full schema"})
 		return
 	}
-	warns, err := spec.Warnings(d, s.Store.FieldsFor)
+	var prev *spec.Dashboard
+	if old, err := s.Store.Dashboard(name); err == nil {
+		prev, _ = spec.Parse(old.Spec)
+	}
+	warns, err := spec.Warnings(d, prev, s.Store.FieldsFor)
 	if err != nil {
 		fail(w, 500, err.Error(), "")
 		return
@@ -504,14 +521,17 @@ func (s *Server) listDashboards(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, len(ds))
 	for i, d := range ds {
-		n, last := 0, ""
+		n, running, last := 0, 0, ""
 		for _, si := range ss {
 			if uses[d.Name][si.ID] {
 				n++
 				last = max(last, si.LastTS)
+				if pushState(si) == "running" {
+					running++
+				}
 			}
 		}
-		out[i] = map[string]any{"name": d.Name, "version": d.Version, "updated_at": d.UpdatedAt, "streams": n, "last_ts": last,
+		out[i] = map[string]any{"name": d.Name, "version": d.Version, "updated_at": d.UpdatedAt, "streams": n, "running": running, "last_ts": last,
 			"url": s.urlPath("/d/" + d.Name)}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i]["last_ts"].(string) > out[j]["last_ts"].(string) })

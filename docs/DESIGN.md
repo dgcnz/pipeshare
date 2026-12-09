@@ -203,7 +203,9 @@ a stream sends a `reset` event so open pages accept the recreated stream (whose 
 deadlines; the CLI batches at most 1000 lines / 4 MiB per request (server limit 32 MiB) and buffers
 at most 10k lines / 64 MiB while the server is unreachable. Snapshots after a reconnect carry a
 generation number; a superseded snapshot is discarded. A fatal push error (e.g. bad token) is
-printed immediately, and the CLI keeps draining stdin.
+printed immediately, and the CLI keeps draining stdin, except when the server refuses the push
+before accepting any batch (stream taken or missing, bad token): nothing was sent, so it exits
+non-zero at once and a backgrounded feed fails visibly (#10).
 
 **Idempotent ingest**: the CLI sends `Pipeshare-Batch: <producer-id>:<n>`, numbering its batches
 0, 1, 2, … and sending them in order. The first producer to send owns the stream; the server stores
@@ -385,5 +387,17 @@ Known gaps:
   named after the Draco rule. Data-dependent rules (log over non-positive values) wait for
   evidence; seeing the rendered chart stays #3. Rejected: silently adding `clip: true`, which
   hides the problem and diverges from plain Vega-Lite.
+- Feed state is visible (#9). An agent asked "are these plots stale?" had to `pgrep` the
+  producer host, and a refused restart sat at 0 rows with only a stderr line (ivi feedback). The
+  server already hears every push (heartbeats, the end-of-input batch), so it reports a state per
+  stream: never, running, ended (its input ended) or lost (silent for 3 min without ending:
+  killed, crashed or failing). `stream get`/`ls` print it; each dashboard panel whose feeds
+  stopped says "feed finished" or "feed stopped unexpectedly". Rejected from the same feedback:
+  `stream restart -- <cmd>` and `push --reset` (a bundled workflow agents can chain from four
+  documented commands; reset would mix feeds), `dash set <panel>` (`dash get | jq | dash apply
+  -f -` is one pipe), stat `stale_after` (a `_ts` filter does it).
+- Apply warns only about panels that changed since the previous version (#11): the same
+  "field missing" lines on every edit of an unrelated panel taught agents to skip warnings,
+  lint included. Creating a dashboard still warns about every panel.
 - Rejected: agent-written parser plugins against a protobuf schema (new API to learn, heavy client
   deps, Python-only). `parse.py | pipeshare push` covers it; type-change warnings may come later.

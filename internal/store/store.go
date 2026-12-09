@@ -89,6 +89,9 @@ type StreamInfo struct {
 	LastTS    string   `json:"last_ts"`   // last row
 	LastSeen  string   `json:"last_seen"` // last request from its producer (rows or heartbeat)
 	CreatedAt string   `json:"created_at"`
+	Claimed   bool     `json:"-"`    // a push has sent to it
+	Ended     bool     `json:"-"`    // its push said its input ended
+	Push      string   `json:"push"` // set by the server: never, running, ended or lost
 	Fields    []string `json:"fields"`
 }
 
@@ -155,6 +158,7 @@ CREATE TABLE IF NOT EXISTS dashboards (
 		{"streams", "last_batch", "INTEGER NOT NULL DEFAULT -1"},
 		{"streams", "last_seen", "TEXT NOT NULL DEFAULT ''"},
 		{"streams", "created_at", "TEXT NOT NULL DEFAULT ''"},
+		{"streams", "ended", "INTEGER NOT NULL DEFAULT 0"},
 		{"dashboards", "version", "INTEGER NOT NULL DEFAULT 1"},
 	} {
 		var n int
@@ -310,13 +314,9 @@ func (s *Store) Append(stream string, objs [][]byte, keys map[string]bool, b Bat
 			return nil, err
 		}
 	}
-	seen := now
-	if b.End {
-		seen = ""
-	}
-	if _, err := tx.Exec(`UPDATE streams SET producer=?, last_batch=?, last_seen=?, last_seq=?, rows=rows+?,
+	if _, err := tx.Exec(`UPDATE streams SET producer=?, last_batch=?, last_seen=?, ended=?, last_seq=?, rows=rows+?,
 		last_ts=CASE WHEN ?>0 THEN ? ELSE last_ts END WHERE name=?`,
-		b.Producer, b.N, seen, lastSeq, len(objs), len(objs), now, stream); err != nil {
+		b.Producer, b.N, now, b.End, lastSeq, len(objs), len(objs), now, stream); err != nil {
 		return nil, err
 	}
 	if s.Retain > 0 {
@@ -373,8 +373,8 @@ func (s *Store) Recent(stream string, limit int, after int64, maxBytes int) ([]R
 
 func (s *Store) Stream(name string) (*StreamInfo, error) {
 	si := &StreamInfo{ID: name}
-	err := s.db.QueryRow(`SELECT rows, last_seq, last_ts, last_seen, created_at FROM streams WHERE name=?`, name).
-		Scan(&si.Rows, &si.LastSeq, &si.LastTS, &si.LastSeen, &si.CreatedAt)
+	err := s.db.QueryRow(`SELECT rows, last_seq, last_ts, last_seen, created_at, producer!='', producer='closed' OR ended=1 OR (producer!='' AND last_seen='') FROM streams WHERE name=?`, name).
+		Scan(&si.Rows, &si.LastSeq, &si.LastTS, &si.LastSeen, &si.CreatedAt, &si.Claimed, &si.Ended)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
@@ -402,14 +402,14 @@ func (s *Store) Fields(stream string) ([]string, error) {
 }
 
 func (s *Store) Streams() ([]StreamInfo, error) {
-	q, err := s.db.Query(`SELECT name, rows, last_seq, last_ts, last_seen, created_at FROM streams ORDER BY name`)
+	q, err := s.db.Query(`SELECT name, rows, last_seq, last_ts, last_seen, created_at, producer!='', producer='closed' OR ended=1 OR (producer!='' AND last_seen='') FROM streams ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
 	var out []StreamInfo
 	for q.Next() {
 		var si StreamInfo
-		if err := q.Scan(&si.ID, &si.Rows, &si.LastSeq, &si.LastTS, &si.LastSeen, &si.CreatedAt); err != nil {
+		if err := q.Scan(&si.ID, &si.Rows, &si.LastSeq, &si.LastTS, &si.LastSeen, &si.CreatedAt, &si.Claimed, &si.Ended); err != nil {
 			q.Close()
 			return nil, err
 		}

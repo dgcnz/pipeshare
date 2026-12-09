@@ -12,6 +12,8 @@ type streamItem struct {
 	LastTS    string   `json:"last_ts"`
 	CreatedAt string   `json:"created_at"`
 	Live      bool     `json:"live"` // a running push feeds it
+	Push      string   `json:"push"` // never, running, ended or lost
+	LastSeen  string   `json:"last_seen"`
 	Fields    []string `json:"fields"`
 	UsedBy    []string `json:"used_by"`
 	URL       string   `json:"url"`
@@ -25,6 +27,7 @@ type dashItem struct {
 	Name    string `json:"name"`
 	Version int64  `json:"version"`
 	Streams int    `json:"streams"`
+	Running int    `json:"running"` // streams fed by a running push
 	LastTS  string `json:"last_ts"`
 	URL     string `json:"url"`
 }
@@ -49,6 +52,19 @@ func inventory(c *client) ([]streamItem, []dashItem, error) {
 }
 
 // ago renders a server timestamp as "5m ago".
+// pushText describes what feeds a stream, as the server reports it.
+func pushText(state, lastSeen string) string {
+	switch state {
+	case "running":
+		return "push running"
+	case "ended":
+		return "push ended (its input ended)"
+	case "lost":
+		return "push lost (silent since " + ago(lastSeen) + " without ending: killed, crashed or failing)"
+	}
+	return "no push yet"
+}
+
 func ago(ts string) string {
 	t, err := time.Parse("2006-01-02T15:04:05.000000Z", ts)
 	if err != nil {
@@ -77,7 +93,7 @@ func runLs(c *client, asJSON bool) int {
 	}
 	fmt.Printf("dashboards (%d):\n", len(ds))
 	for _, d := range ds {
-		fmt.Printf("  %s  %d streams, updated %s  %s\n", d.Name, d.Streams, ago(d.LastTS), d.URL)
+		fmt.Printf("  %s  %d streams (%d pushing), updated %s  %s\n", d.Name, d.Streams, d.Running, ago(d.LastTS), d.URL)
 	}
 	var used, orphans []streamItem
 	for _, s := range ss {
@@ -92,10 +108,7 @@ func runLs(c *client, asJSON bool) int {
 		if len(fields) > 50 {
 			fields = fields[:47] + "..."
 		}
-		state := ""
-		if s.Live {
-			state = ", push running"
-		}
+		state := ", " + pushText(s.Push, s.LastSeen)
 		where := ""
 		if len(s.UsedBy) > 0 {
 			where = " in " + strings.Join(s.UsedBy, ",")

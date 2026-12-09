@@ -238,10 +238,21 @@ func checkLayout(d *Dashboard) []Error {
 
 // Warnings reports misleading chart designs (Lint), streams that do not
 // exist (yet) and fields referenced by panels that are not in the data.
-// fieldsFor maps ids -> existing stream -> fields.
-func Warnings(d *Dashboard, fieldsFor func(ids []string) (map[string][]string, error)) ([]string, error) {
+// fieldsFor maps ids -> existing stream -> fields. Panels identical to one in
+// prev (the version being replaced; nil when creating) are skipped: warnings
+// repeated on every edit teach agents to ignore them.
+func Warnings(d, prev *Dashboard, fieldsFor func(ids []string) (map[string][]string, error)) ([]string, error) {
+	seen := map[string]bool{}
+	if prev != nil {
+		for _, p := range prev.Panels {
+			seen[panelKey(p)] = true
+		}
+	}
 	var warns []string
 	for i, p := range d.Panels {
+		if seen[panelKey(p)] {
+			continue
+		}
 		at := fmt.Sprintf("panels[%d]", i)
 		if p.Type == "chart" {
 			warns = append(warns, Lint(at+".vega", p.Vega)...)
@@ -437,4 +448,10 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// panelKey identifies a panel's content (json.Marshal compacts the Vega spec).
+func panelKey(p Panel) string {
+	b, _ := json.Marshal(p)
+	return string(b)
 }

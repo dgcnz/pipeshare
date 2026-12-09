@@ -46,7 +46,7 @@ func TestWarnings(t *testing.T) {
 	d, _ := Parse([]byte(`{"panels":[{"type":"chart","streams":["exp-1","exp-2"],"vega":{
 		"transform":[{"calculate":"datum.loss*2","as":"double"}],
 		"mark":"line","encoding":{"x":{"field":"step"},"y":{"field":"los"},"color":{"field":"_stream"},"size":{"field":"double"},"opacity":{"field":"acc"}}}}]}`))
-	warns, _ := Warnings(d, fields(map[string][]string{"exp-1": {"step", "loss", "acc"}, "exp-2": {"step", "loss"}}))
+	warns, _ := Warnings(d, nil, fields(map[string][]string{"exp-1": {"step", "loss", "acc"}, "exp-2": {"step", "loss"}}))
 	got := strings.Join(warns, "\n")
 	if !strings.Contains(got, `"los" not found in exp-1, exp-2; did you mean "loss"?`) {
 		t.Errorf("missing typo warning:\n%s", got)
@@ -61,7 +61,7 @@ func TestWarnings(t *testing.T) {
 
 func TestWarnNoStreams(t *testing.T) {
 	d, _ := Parse([]byte(`{"panels":[{"type":"logs","streams":["here","future"]}]}`))
-	warns, _ := Warnings(d, fields(map[string][]string{"here": {"x"}}))
+	warns, _ := Warnings(d, nil, fields(map[string][]string{"here": {"x"}}))
 	if len(warns) != 1 || !strings.Contains(warns[0], "no stream future") {
 		t.Fatalf("warns=%v", warns)
 	}
@@ -100,7 +100,7 @@ func TestInlineLayerAndImageWarnings(t *testing.T) {
 			{"mark":"line","encoding":{"y":{"field":"loss"}}},
 			{"data":{"values":[{"baseline":0.5}]},"mark":"rule","encoding":{"y":{"field":"baseline"}}}]}},
 		{"type":"images","streams":["exp-1"],"field":"img"}]}`))
-	warns, _ := Warnings(d, fields(map[string][]string{"exp-1": {"loss", "image"}}))
+	warns, _ := Warnings(d, nil, fields(map[string][]string{"exp-1": {"loss", "image"}}))
 	got := strings.Join(warns, "\n")
 	if strings.Contains(got, "baseline") {
 		t.Errorf("inline field should not warn:\n%s", got)
@@ -162,5 +162,23 @@ func TestReplaceStream(t *testing.T) {
 	}
 	if _, changed, _ := ReplaceStream(in, "zz", "b"); changed {
 		t.Fatal("no panel lists zz")
+	}
+}
+
+func TestWarningsSkipUnchangedPanels(t *testing.T) {
+	chart := `{"type":"chart","streams":["a"],"vega":{"mark":"line","encoding":{"x":{"field":"epoch","type":"quantitative"}}}}`
+	prev, _ := Parse([]byte(`{"panels":[` + chart + `,{"type":"markdown","text":"old"}]}`))
+	// same chart, reformatted and moved; only the markdown changed
+	d, errs := Parse([]byte(`{"panels":[{"type":"markdown","text":"new"},
+		{"type": "chart", "streams": ["a"], "vega": {"mark": "line", "encoding": {"x": {"field": "epoch", "type": "quantitative"}}}}]}`))
+	if len(errs) > 0 {
+		t.Fatal(errs)
+	}
+	have := fields(map[string][]string{"a": {"step"}})
+	if w, _ := Warnings(d, prev, have); len(w) != 0 {
+		t.Fatalf("unchanged chart re-warned: %v", w)
+	}
+	if w, _ := Warnings(d, nil, have); len(w) != 1 || !strings.HasPrefix(w[0], "panels[1]") {
+		t.Fatalf("creating warns about everything: %v", w)
 	}
 }

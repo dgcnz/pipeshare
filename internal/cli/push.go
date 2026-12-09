@@ -55,14 +55,18 @@ type pushSummary struct {
 	Unsent  int    `json:"unsent"`
 	URL     string `json:"url,omitempty"`
 	Error   string `json:"error,omitempty"`
+	// Refused: the server rejected the push before any batch was accepted
+	// (stream taken or missing, bad token). Nothing was sent, so exiting
+	// can't lose data; it makes a background feed fail visibly.
+	Refused bool `json:"refused,omitempty"`
 }
 
 func runPush(c *client, stream string, tee bool, bufCap int, asJSON bool) int {
 	p := &pusher{c: c, stream: stream, tee: tee, cap: bufCap, wake: make(chan struct{}, 1)}
 	done := make(chan pushSummary)
 	go func() { done <- p.send() }()
-	p.read(os.Stdin)
-	sum := <-done
+	go p.read(os.Stdin)
+	sum := <-done // send returns after stdin ended, or at once if refused
 
 	if sum.Sent == 0 && sum.Error == "" && sum.Unsent == 0 {
 		sum.Error = "no valid JSON rows on stdin"
@@ -93,7 +97,7 @@ func runPush(c *client, stream string, tee bool, bufCap int, asJSON bool) int {
 	switch {
 	case errors.As(p.fatal, new(*netErr)):
 		return exitUnreachable
-	case sum.Error != "" || sum.Unsent > 0:
+	case sum.Refused || sum.Error != "" || sum.Unsent > 0:
 		return exitUsage
 	}
 	return exitOK
@@ -232,7 +236,15 @@ func (p *pusher) send() pushSummary {
 		if p.fatal != nil {
 			sum.Unsent += len(batch) // keep draining stdin, discard
 		} else if len(batch) > 0 || (!last && time.Since(lastPost) >= heartbeat) {
-			if err := p.post(batch, fmt.Sprintf("%s:%d", producer, n), &sum); err != nil {
+			if err := p.post(batch, fmt.Sprintf("%s:%d", producer, n), &sum); err != nil && n == 0 && errors.As(err, new(*apiErr)) {
+				p.mu.Lock()
+				p.fatal = err
+				sum.Skipped, sum.Dropped, sum.Unsent = p.skipped, p.dropped, len(batch)+len(p.buf)
+				p.mu.Unlock()
+				sum.Error, sum.Refused = err.Error(), true
+				fmt.Fprintf(os.Stderr, "pipeshare: error: %v\npipeshare: push refused before anything was sent; exiting\n", err)
+				return sum
+			} else if err != nil {
 				p.setFatal(err)
 				sum.Unsent += len(batch)
 			} else {

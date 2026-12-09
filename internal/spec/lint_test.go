@@ -49,7 +49,7 @@ func TestLintRunsWithoutStreams(t *testing.T) {
 	if len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	w, err := Warnings(d, fields(nil))
+	w, err := Warnings(d, nil, fields(nil))
 	if err != nil || len(w) != 1 || !strings.HasPrefix(w[0], "panels[0].vega: bar length must start at 0") {
 		t.Fatalf("warnings %v, err %v", w, err)
 	}

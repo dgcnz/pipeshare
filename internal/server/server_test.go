@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"pipeshare/internal/store"
 )
@@ -210,5 +211,23 @@ func TestStreamsAndDashboards(t *testing.T) {
 	want := map[string]string{a: "live=true used=0", b: "live=true used=1", idle: "live=false used=0"}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("streams: got %v want %v", got, want)
+	}
+}
+
+func TestPushState(t *testing.T) {
+	now := time.Now().UTC()
+	at := func(d time.Duration) string { return now.Add(-d).Format("2006-01-02T15:04:05.000000Z") }
+	for _, c := range []struct {
+		si   store.StreamInfo
+		want string
+	}{
+		{store.StreamInfo{}, "never"},
+		{store.StreamInfo{Claimed: true, LastSeen: at(time.Minute)}, "running"},
+		{store.StreamInfo{Claimed: true, LastSeen: at(time.Hour)}, "lost"},
+		{store.StreamInfo{Claimed: true, Ended: true, LastSeen: at(time.Hour)}, "ended"},
+	} {
+		if got := pushState(c.si); got != c.want {
+			t.Errorf("%+v: got %s, want %s", c.si, got, c.want)
+		}
 	}
 }

@@ -51,13 +51,18 @@ to stdout. Every row gets server fields: _stream (id), _seq (counter), _ts (inge
 Put the facts in the rows: emit the run's config (lr, depth, dataset, ...) in every row,
 so charts can use whatever the plot is about. Stream ids carry no meaning.
 
-Restarting a feed (crash, reboot): push to a NEW stream, replaying the source from the
-start (tail -n+1), then switch the dashboards over. A second push to a used stream fails,
-so two feeds never mix their rows into one view.
+Restarting a feed (crash, reboot, a fix to your parser): push to a new stream, replaying
+the source from the start (tail -n+1). A second push to a used stream is refused and exits
+non-zero, so two feeds never mix their rows into one view. ` + "`stream replace`" + ` swaps the id
+in every dashboard; no spec editing needed:
 
   new=$(pipeshare stream create)
   tail -n+1 -F train.log | python parse.py | pipeshare stream push $new &
   pipeshare stream replace $old $new && pipeshare stream rm $old
+
+Is a feed still running? ` + "`stream get`" + ` and ` + "`ls`" + ` say "push running", "push ended" (its input
+ended) or "push lost" (silent without ending: killed, crashed or failing); dashboards show the
+same under each panel whose feeds stopped.
 
 A poller (e.g. of W&B) is one long-running process writing to one push; keep its state in
 memory, so a restart replays everything into a new stream:
@@ -114,6 +119,9 @@ Status at a glance: compute conditions in your script and push them as fields:
 
   {"type": "stat", "streams": [...], "by": "run", "fields": ["converged", "loss", "step"]}
 
+Hide keys that stopped reporting (e.g. finished jobs) by filtering on ingest time:
+"filter": "time(datum._ts) > now() - 25*60*1000".
+
 Latest value per run as a chart (standard Vega-Lite argmax):
 
   {"type": "chart", "streams": [...], "filter": "isValid(datum.val_loss)",
@@ -148,8 +156,14 @@ To change an existing dashboard, edit what is there, never a stale copy:
   pipeshare dash apply losses -f d.json
 
 If someone changed it after your get, apply fails: get it again and redo your edit.
+Small edits are one pipe (apply reads - as stdin), e.g. one markdown panel's text:
+
+  pipeshare dash get losses | jq --rawfile t notes.md '(.panels[] | select(.id=="notes")).text = $t' \
+    | pipeshare dash apply losses -f -
+
 Structural problems are errors; streams or fields without data yet, and misleading chart
-designs, are warnings: the spec is applied, read them and fix what they name.
+designs, are warnings: the spec is applied, read them and fix what they name. Warnings cover
+the panels you changed (all of them when creating).
 Full schema: ` + "`pipeshare schema`" + `.
 
 ## Files: images, videos, CSV

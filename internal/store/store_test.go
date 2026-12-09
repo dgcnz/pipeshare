@@ -116,6 +116,24 @@ func TestOneProducerPerStream(t *testing.T) {
 	}
 }
 
+func TestPushEndIsRecorded(t *testing.T) {
+	s := open(t)
+	a, _ := newStream(t, s)
+	if info, _ := s.Stream(a); info.Claimed || info.Ended {
+		t.Fatalf("fresh stream: %+v", info)
+	}
+	appendKey(s, a, `{"x":1}`, "p:0")
+	if info, _ := s.Stream(a); !info.Claimed || info.Ended {
+		t.Fatalf("pushing: %+v", info)
+	}
+	if _, err := s.Append(a, nil, nil, Batch{Producer: "p", N: 1, End: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := s.Stream(a); !info.Ended || info.LastSeen == "" {
+		t.Fatalf("ended push keeps when it was last heard: %+v", info)
+	}
+}
+
 func TestRetention(t *testing.T) {
 	s := open(t)
 	s.Retain = 3
