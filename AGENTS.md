@@ -49,3 +49,14 @@ This codebase is yours, you decide what gets refactored etc. I only will provide
 - Build: `go build ./cmd/pipeshare`. Test: `go test ./...`.
 - Work is tracked in GitHub issues (`gh issue list`); agents using pipeshare elsewhere report
   problems there with the `agent-feedback` label. Reference the issue in commits that fix it.
+
+## References
+
+- [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/) (Anthropic, Dec 2026).
+  Two ideas to keep:
+  - Every piece of structure we add for agents (a panel option, a manual rule, a warning) must
+    enforce a real boundary (URL, auth, live updates, a push that never blocks) or prove useful
+    in testing. Otherwise, give agents a general standard interface (pipes, JSONL, Vega-Lite,
+    maybe SQL) and let them figure it out.
+  - Change the manual or interface on evidence, not instinct: measure before and after with evals,
+    and read the `agent-feedback` issues agents file.
